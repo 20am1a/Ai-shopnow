@@ -39,6 +39,7 @@ const HEADER_LANGUAGES = [
 
 interface TopNavProps {
   activePage: PageId;
+  voiceActive?: boolean;
   isAdminView: boolean;
   onSelectPage: (page: PageId) => void;
   theme: ThemeMode;
@@ -57,6 +58,7 @@ interface TopNavProps {
 
 export function TopNav({
   activePage,
+  voiceActive = false,
   isAdminView,
   onSelectPage,
   theme,
@@ -220,7 +222,7 @@ export function TopNav({
 
               <button
                 type="button"
-                className={`shop-voice-pill${activePage === "voice" ? " shop-voice-pill--active" : ""}`}
+                className={`shop-voice-pill${voiceActive || activePage === "voice" ? " shop-voice-pill--active" : ""}`}
                 onClick={() => {
                   onSelectPage("voice");
                   closePopovers();

@@ -5516,3 +5516,107 @@ button:disabled {
   color: var(--accent-blue);
   border: 1px solid var(--border-strong);
 }
+
+/* On-page AI Voice Drawer & Floating Pill */
+
+.voice-backdrop {
+  display: flex;
+  justify-content: flex-end;
+  align-items: stretch;
+  padding: 0;
+}
+
+.voice-backdrop--hidden {
+  display: none;
+}
+
+.voice-drawer {
+  width: 100%;
+  max-width: 720px;
+  height: 100vh;
+  overflow-y: auto;
+  border-radius: 20px 0 0 20px;
+  padding: 18px 20px 28px;
+  background: var(--bg-glass-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.voice-drawer-body .voice-hero-grid {
+  grid-template-columns: 1fr;
+}
+
+.voice-drawer-body .grid-1-1 {
+  grid-template-columns: 1fr;
+}
+
+.voice-drawer-header {
+  position: sticky;
+  top: -18px;
+  z-index: 5;
+  margin: -18px -20px 4px;
+  padding: 14px 20px;
+  background: var(--bg-glass-strong);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.voice-drawer-header__icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, var(--accent-blue), var(--accent-teal));
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.voice-mini-fab {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-blue);
+  background: linear-gradient(135deg, var(--accent-blue), var(--accent-teal));
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 0.88rem;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+}
+
+.voice-mini-fab__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: #4ade80;
+  box-shadow: 0 0 0 4px rgba(74, 222, 128, 0.28);
+}
+
+@media (max-width: 640px) {
+  .voice-drawer {
+    max-width: 100%;
+    border-radius: 0;
+    padding: 14px 14px 24px;
+  }
+
+  .voice-drawer-header {
+    margin: -14px -14px 4px;
+    padding: 12px 14px;
+  }
+
+  .voice-mini-fab {
+    right: 14px;
+    bottom: 14px;
+  }
+}

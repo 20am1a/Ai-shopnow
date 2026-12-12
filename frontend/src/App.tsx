@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Mic } from "lucide-react";
 
 import {
   addShopCartItem,
@@ -200,6 +201,15 @@ export function App() {
   const [lastPlacedOrder, setLastPlacedOrder] = useState<ShopDemoOrder | null>(null);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
+  const [voiceDockOpen, setVoiceDockOpen] = useState(false);
+  const [voiceDockMinimized, setVoiceDockMinimized] = useState(false);
+  const [voiceAutoStartNonce, setVoiceAutoStartNonce] = useState(0);
+  const [voiceMiniState, setVoiceMiniState] = useState<{
+    active: boolean;
+    speaking: boolean;
+    muted: boolean;
+    status: string;
+  }>({ active: false, speaking: false, muted: false, status: "disconnected" });
 
   const [selectedLanguage, setSelectedLanguage] = useState<string>(() =>
     getStoredValue(LANG_STORAGE_KEY, "English"),
@@ -420,8 +430,21 @@ export function App() {
     }
   }, [notify, shopProducts.length]);
 
+  const openVoiceOnCurrentPage = useCallback((prompt?: string) => {
+    if (prompt) {
+      setInitialVoicePrompt(prompt);
+    }
+    setVoiceDockOpen(true);
+    setVoiceDockMinimized(false);
+    setVoiceAutoStartNonce((prev) => prev + 1);
+  }, []);
+
   const handleSelectPage = useCallback(
     (page: PageId) => {
+      if (page === "voice") {
+        openVoiceOnCurrentPage();
+        return;
+      }
       setActivePage(page);
       setGlobalSearch("");
       if (
@@ -433,7 +456,7 @@ export function App() {
         void refreshShoppingState();
       }
     },
-    [refreshShoppingState],
+    [openVoiceOnCurrentPage, refreshShoppingState],
   );
 
   const handleSelectCategoryAndBrowse = useCallback(
@@ -448,17 +471,21 @@ export function App() {
   const handleOpenProduct = useCallback((productId: string) => {
     setSelectedProductId(productId);
     setActivePage("product_detail");
+    setVoiceDockMinimized(true);
   }, []);
 
   const handleTrackOrder = useCallback((orderCode: string) => {
     setTrackOrderCode(orderCode);
     setActivePage("order_tracking");
+    setVoiceDockMinimized(true);
   }, []);
 
-  const handleStartVoicePrompt = useCallback((prompt: string) => {
-    setInitialVoicePrompt(prompt);
-    setActivePage("voice");
-  }, []);
+  const handleStartVoicePrompt = useCallback(
+    (prompt: string) => {
+      openVoiceOnCurrentPage(prompt);
+    },
+    [openVoiceOnCurrentPage],
+  );
 
   const handleAddProductToCart = useCallback(
     async (
@@ -732,6 +759,7 @@ export function App() {
       <div className={isAdminView ? "saas-main" : "shop-main"}>
         <TopNav
           activePage={activePage}
+          voiceActive={voiceDockOpen && !voiceDockMinimized}
           isAdminView={isAdminView}
           onSelectPage={handleSelectPage}
           theme={theme}
@@ -1079,6 +1107,82 @@ export function App() {
         onGoToCartPage={() => handleSelectPage("cart")}
         onGoToCheckout={() => handleSelectPage("checkout")}
       />
+
+      {voiceDockOpen && activePage !== "voice" && (
+        <>
+          <div
+            className={`modal-backdrop voice-backdrop${voiceDockMinimized ? " voice-backdrop--hidden" : ""}`}
+            onClick={() =>
+              voiceMiniState.active
+                ? setVoiceDockMinimized(true)
+                : setVoiceDockOpen(false)
+            }
+          >
+            <aside
+              className="glass-card voice-drawer"
+              role="dialog"
+              aria-modal="true"
+              aria-label="AI Voice Assistant"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <VoiceAssistantPage
+                kpis={legacyAnalytics?.kpis ?? null}
+                selectedLanguage={selectedLanguage}
+                onChangeLanguage={handleChangeLanguage}
+                selectedVoice={selectedVoice}
+                onChangeVoice={handleChangeVoice}
+                onNotify={notify}
+                onRequestConfirm={setConfirmDialog}
+                cart={shopCart}
+                catalogCount={shopProducts.length}
+                demoOrdersCount={shopOrders.length}
+                initialVoicePrompt={initialVoicePrompt}
+                onClearInitialPrompt={() => setInitialVoicePrompt(null)}
+                onOpenProduct={handleOpenProduct}
+                onAddProductToCart={(p, variant, clr) =>
+                  void handleAddProductToCart(p, variant, 1, clr)
+                }
+                onBuyNowProduct={(p, variant, clr) =>
+                  void handleBuyNow(p, variant, 1, clr)
+                }
+                onSyncShoppingState={() => void refreshShoppingState()}
+                onTrackOrder={handleTrackOrder}
+                onNavigate={handleSelectPage}
+                onUiControlEvent={handleUiControlEvent}
+                isDrawerMode
+                autoStartNonce={voiceAutoStartNonce}
+                onMinimizeDrawer={() => setVoiceDockMinimized(true)}
+                onCloseDrawer={() => {
+                  setVoiceDockMinimized(false);
+                  setVoiceDockOpen(false);
+                }}
+                onVoiceStateChange={setVoiceMiniState}
+              />
+            </aside>
+          </div>
+
+          {voiceDockMinimized && (
+            <button
+              type="button"
+              className="voice-mini-fab"
+              onClick={() => setVoiceDockMinimized(false)}
+              aria-label="Open AI Voice assistant"
+            >
+              <span className="voice-mini-fab__dot" />
+              <Mic size={16} />
+              <span>
+                {voiceMiniState.speaking
+                  ? "AI Voice Speaking..."
+                  : voiceMiniState.active
+                    ? voiceMiniState.muted
+                      ? "AI Voice (Muted)"
+                      : "AI Voice · Listening..."
+                    : "Open AI Voice"}
+              </span>
+            </button>
+          )}
+        </>
+      )}
 
       <ToastContainer
         toasts={toasts}

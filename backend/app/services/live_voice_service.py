@@ -15,6 +15,7 @@ from starlette.websockets import WebSocketState
 from websockets.exceptions import InvalidStatus, WebSocketException
 
 from app.config import Settings, get_settings, is_origin_allowed
+from app.db_adapter import should_use_postgres
 from app.services.gemini_service import PLACEHOLDER_KEYS
 from app.services.voice_shopping_tools import (
     ShoppingVoiceSessionContext,
@@ -356,12 +357,13 @@ async def _handle_tool_call(
                 },
             )
 
+            use_postgres = should_use_postgres(None, settings)
             if mode == "shopping":
                 outcome = await asyncio.to_thread(
                     execute_shopping_voice_tool,
                     tool_name,
                     args_dict,
-                    db_path=settings.commerce_database_path,
+                    db_path=None if use_postgres else settings.commerce_database_path,
                     context=shopping_context,
                 )
             else:
@@ -369,16 +371,24 @@ async def _handle_tool_call(
                     execute_voice_tool,
                     tool_name,
                     args_dict,
-                    settings.database_path,
+                    None if use_postgres else settings.database_path,
                 )
 
-            logger.info(
-                "Voice tool executed: mode=%s tool=%s status=%s found=%s",
-                mode,
-                outcome.tool_name,
-                outcome.status,
-                outcome.found,
-            )
+            if outcome.status == "error":
+                logger.warning(
+                    "Voice tool error: mode=%s tool=%s summary=%s",
+                    mode,
+                    outcome.tool_name,
+                    outcome.summary,
+                )
+            else:
+                logger.info(
+                    "Voice tool executed: mode=%s tool=%s status=%s found=%s",
+                    mode,
+                    outcome.tool_name,
+                    outcome.status,
+                    outcome.found,
+                )
 
             await _safe_send_json(
                 websocket,

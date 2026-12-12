@@ -13,6 +13,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Minus,
   PackageCheck,
   ShieldCheck,
   ShoppingBag,
@@ -25,6 +26,7 @@ import {
   Truck,
   User,
   Volume2,
+  X,
   Zap,
 } from "lucide-react";
 
@@ -181,6 +183,16 @@ interface VoiceAssistantPageProps {
   onTrackOrder?: (orderCode: string) => void;
   onNavigate?: (page: PageId) => void;
   onUiControlEvent?: (event: VoiceUiEvent) => void;
+  isDrawerMode?: boolean;
+  autoStartNonce?: number;
+  onMinimizeDrawer?: () => void;
+  onCloseDrawer?: () => void;
+  onVoiceStateChange?: (state: {
+    active: boolean;
+    speaking: boolean;
+    muted: boolean;
+    status: VoiceConnectionStatus;
+  }) => void;
 }
 
 export function VoiceAssistantPage({
@@ -202,6 +214,11 @@ export function VoiceAssistantPage({
   onTrackOrder,
   onNavigate,
   onUiControlEvent,
+  isDrawerMode = false,
+  autoStartNonce = 0,
+  onMinimizeDrawer,
+  onCloseDrawer,
+  onVoiceStateChange,
 }: VoiceAssistantPageProps) {
   const [status, setStatus] = useState<VoiceConnectionStatus>("disconnected");
   const [isMuted, setIsMuted] = useState<boolean>(false);
@@ -235,6 +252,7 @@ export function VoiceAssistantPage({
   const micLevelRef = useRef<number>(0);
   const speakerLevelRef = useRef<number>(0);
   const pendingPromptRef = useRef<string | null>(null);
+  const lastAutoStartNonceRef = useRef<number>(0);
 
   useEffect(() => {
     if (autoScroll) {
@@ -639,15 +657,36 @@ export function VoiceAssistantPage({
     }
   }
 
+  const isSessionActive =
+    status === "connected" ||
+    status === "connecting" ||
+    status === "reconnecting";
+
+  useEffect(() => {
+    onVoiceStateChange?.({
+      active: isSessionActive,
+      speaking: isSpeaking,
+      muted: isMuted,
+      status,
+    });
+  }, [isSessionActive, isSpeaking, isMuted, status, onVoiceStateChange]);
+
   useEffect(() => {
     if (initialVoicePrompt) {
       const promptToSend = initialVoicePrompt;
       onClearInitialPrompt?.();
+      lastAutoStartNonceRef.current = autoStartNonce;
       handleQuickQuestion(promptToSend);
+      return;
+    }
+    if (autoStartNonce > lastAutoStartNonceRef.current) {
+      lastAutoStartNonceRef.current = autoStartNonce;
+      if (!isSessionActive) {
+        void startVoiceSession();
+      }
     }
   });
-
-  function handleClearTranscript() {
+    function handleClearTranscript() {
     onRequestConfirm({
       title: "Clear voice transcript?",
       message:
@@ -670,11 +709,6 @@ export function VoiceAssistantPage({
       onNotify("Could not copy response", "error");
     }
   }
-
-  const isSessionActive =
-    status === "connected" ||
-    status === "connecting" ||
-    status === "reconnecting";
 
   const latestUser = [...transcript].reverse().find((t) => t.role === "user");
   const latestAi = [...transcript].reverse().find((t) => t.role === "assistant");
@@ -701,7 +735,47 @@ export function VoiceAssistantPage({
       : "";
 
   return (
-    <div className="page-stack">
+    <div className={isDrawerMode ? "page-stack voice-drawer-body" : "page-stack"}>
+      {isDrawerMode && (
+        <div className="voice-drawer-header">
+          <div className="title-with-icon">
+            <span className="voice-drawer-header__icon">
+              <Mic size={16} />
+            </span>
+            <div>
+              <strong>AI Voice</strong>
+              <span className="mini-sub" style={{ display: "block" }}>
+                Active right on this page · {selectedLanguage}
+              </span>
+            </div>
+          </div>
+          <div className="btn-row">
+            {onMinimizeDrawer && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onMinimizeDrawer}
+                title="Minimize AI Voice while browsing this page"
+                aria-label="Minimize AI Voice"
+              >
+                <Minus size={16} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                void handleStopConversation();
+                onCloseDrawer?.();
+              }}
+              title="Stop and close AI Voice"
+              aria-label="Close AI Voice"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+      )}
       <div className="voice-hero-grid">
         {/* Left: Glowing Microphone Orb & Dual Waveform Stage */}
         <section className="glass-card voice-stage-card">

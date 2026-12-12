@@ -778,3 +778,94 @@ def test_ai_shopnow_material_search_alternatives_preferences_3d_honesty_and_cart
     assert removed.found is True
     remaining_ids = [i["product_id"] for i in removed.payload["cart"]["items"]]
     assert remaining_ids == ["mens-01"]
+
+
+def test_live_voice_tool_call_routes_to_postgres_when_database_url_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When DATABASE_URL is configured, live voice tools must pass db_path=None so Postgres is queried."""
+    settings = replace(
+        _init_isolated_dbs(tmp_path),
+        database_url="postgresql://postgres.demo:pass@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres?sslmode=require",
+        commerce_database_path=tmp_path / "does_not_exist_on_render.db",
+        database_path=tmp_path / "does_not_exist_ops.db",
+    )
+
+    seen_db_paths: list[Any] = []
+
+    def _fake_shopping_exec(tool_name, raw_args, *, db_path=None, context=None):
+        seen_db_paths.append(("shopping", tool_name, db_path))
+        return SimpleNamespace(
+            tool_name=tool_name,
+            status="completed",
+            found=True,
+            summary="Found 4 laptops",
+            insight="4 laptops found",
+            metrics={"matches": 4},
+            payload={"items": [{"id": "elec-01"}], "total": 4},
+            ui_event=None,
+        )
+
+    def _fake_legacy_exec(tool_name, raw_args, db_path=None):
+        seen_db_paths.append(("legacy", tool_name, db_path))
+        return SimpleNamespace(
+            tool_name=tool_name,
+            status="completed",
+            found=True,
+            summary="Legacy ok",
+            insight="Legacy ok",
+            metrics={},
+            payload={"ok": True},
+        )
+
+    monkeypatch.setattr(live_voice_service, "execute_shopping_voice_tool", _fake_shopping_exec)
+    monkeypatch.setattr(live_voice_service, "execute_voice_tool", _fake_legacy_exec)
+
+    class _FakeWS:
+        client_state = live_voice_service.WebSocketState.CONNECTED
+
+        async def send_json(self, _data: dict[str, Any]) -> None:
+            return None
+
+    class _FakeSession:
+        async def send_tool_response(self, **_kwargs: Any) -> None:
+            return None
+
+    tool_call = SimpleNamespace(
+        function_calls=[
+            SimpleNamespace(id="c1", name="search_products", args={"query": "laptop", "max_price": 60000})
+        ]
+    )
+
+    async def _run() -> None:
+        gate = asyncio.Event()
+        gate.set()
+        lock = asyncio.Lock()
+        await live_voice_service._handle_tool_call(
+            _FakeWS(),
+            _FakeSession(),
+            tool_call,
+            settings,
+            gate,
+            lock,
+            mode="shopping",
+            shopping_context=ShoppingVoiceSessionContext(session_id="pg-test"),
+        )
+        legacy_call = SimpleNamespace(
+            function_calls=[SimpleNamespace(id="c2", name="get_district_performance", args={})]
+        )
+        await live_voice_service._handle_tool_call(
+            _FakeWS(),
+            _FakeSession(),
+            legacy_call,
+            settings,
+            gate,
+            lock,
+            mode="legacy",
+        )
+
+    asyncio.run(_run())
+    assert seen_db_paths == [
+        ("shopping", "search_products", None),
+        ("legacy", "get_district_performance", None),
+    ]
