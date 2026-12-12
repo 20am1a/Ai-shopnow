@@ -97,8 +97,8 @@ export const NAV_ITEMS: NavItemConfig[] = [
   },
   {
     id: "voice",
-    label: "AI Voice Assistant",
-    subtitle: "Hands-free Gemini Live multilingual shopping & order placement",
+    label: "AI Voice",
+    subtitle: "Hands-free AI Voice multilingual shopping & order placement",
     icon: Mic,
     section: "storefront",
   },

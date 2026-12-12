@@ -227,7 +227,7 @@ export function TopNav({
                 }}
               >
                 <Mic size={15} />
-                <span>Talk to AI</span>
+                <span>AI Voice</span>
               </button>
             </>
           )}
@@ -393,7 +393,7 @@ export function TopNav({
                 setMobileNavOpen(false);
               }}
             >
-              Talk to AI ShopNow
+              AI Voice
             </button>
             <button
               type="button"

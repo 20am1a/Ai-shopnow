@@ -126,7 +126,6 @@ function markLastTurnState(
 
 export function VoicePanel() {
   const [status, setStatus] = useState<VoiceConnectionStatus>("disconnected");
-  const [activeModel, setActiveModel] = useState<string>("gemini-3.8-live");
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [audioLevel, setAudioLevel] = useState<number>(0);
@@ -292,9 +291,6 @@ export function VoicePanel() {
         }
 
         if (payload.type === "status") {
-          if (payload.model) {
-            setActiveModel(payload.model);
-          }
           if (payload.status === "connected") {
             reconnectAttemptsRef.current = 0;
             setStatus("connected");
@@ -453,7 +449,7 @@ export function VoicePanel() {
   const statusText: Record<VoiceConnectionStatus, string> = {
     disconnected: "Disconnected",
     connecting: "Connecting...",
-    connected: `Connected (${activeModel})`,
+    connected: "Connected · AI Voice",
     reconnecting: "Reconnecting...",
     error: "Connection Issue",
   };
@@ -470,12 +466,12 @@ export function VoicePanel() {
   const activityLabel =
     status !== "connected"
       ? status === "connecting" || status === "reconnecting"
-        ? "Preparing Gemini Live session..."
+        ? "Preparing AI Voice session..."
         : "Tap Start Conversation to speak hands-free"
       : runningTool
         ? `Looking up database (${runningTool.toolName})...`
         : isSpeaking
-          ? "AI_ShopNow is speaking (speak anytime to interrupt)"
+          ? "AI Voice is speaking (speak anytime to interrupt)"
           : isMuted
             ? "Microphone muted"
             : "Listening — ask about retailers, districts, stock, or speak in Telugu";
@@ -485,7 +481,7 @@ export function VoicePanel() {
       <div className="panel__header">
         <div>
           <h2 id="voice-heading" className="panel__title">
-            Real-Time Voice Assistant (Gemini Live)
+            Real-Time AI Voice Assistant
           </h2>
           <p className="panel__hint">
             Hands-free voice conversation · English &amp; Telugu · Supports barge-in
@@ -640,7 +636,7 @@ export function VoicePanel() {
           {(latestTool?.insight || latestAssistantReply) && (
             <div className="insight-row">
               <span className="insight-row__label">
-                Gemini summarized insight &amp; spoken response
+                AI Voice summarized insight &amp; spoken response
               </span>
               <p className="insight-row__value">
                 {latestAssistantReply?.text || latestTool?.insight}
@@ -705,7 +701,7 @@ export function VoicePanel() {
             <p className="chat-empty__title">Voice transcript will appear here</p>
             <p className="chat-empty__desc">
               Try saying &ldquo;Hello AI_ShopNow&rdquo; or asking a question in
-              English or Telugu. Start speaking anytime to interrupt Gemini.
+              English or Telugu. Start speaking anytime to interrupt AI Voice.
             </p>
           </div>
         ) : (

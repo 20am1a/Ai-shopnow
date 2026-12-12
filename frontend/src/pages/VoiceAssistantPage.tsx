@@ -204,7 +204,6 @@ export function VoiceAssistantPage({
   onUiControlEvent,
 }: VoiceAssistantPageProps) {
   const [status, setStatus] = useState<VoiceConnectionStatus>("disconnected");
-  const [activeModel, setActiveModel] = useState<string>("gemini-3.8-live");
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [audioLevel, setAudioLevel] = useState<number>(0);
@@ -394,9 +393,6 @@ export function VoiceAssistantPage({
         }
 
         if (payload.type === "status") {
-          if (payload.model) {
-            setActiveModel(payload.model);
-          }
           if (payload.status === "connected") {
             reconnectAttemptsRef.current = 0;
             setStatus("connected");
@@ -547,7 +543,7 @@ export function VoiceAssistantPage({
       ws.onerror = () => {
         if (!manualStopRef.current && !receivedFatalError) {
           setErrorMessage(
-            "Unable to reach the voice server. Confirm FastAPI is running on port 8000.",
+            "Unable to reach the AI Voice server. Please try again shortly.",
           );
           setStatus("error");
         }
@@ -687,13 +683,13 @@ export function VoiceAssistantPage({
 
   const stageStatusText =
     status === "connecting" || status === "reconnecting"
-      ? "Connecting to Gemini Live..."
+      ? "Connecting to AI Voice..."
       : status !== "connected"
         ? "Tap the orb to start speaking"
         : runningTool
           ? `Querying ${runningTool.toolName}...`
           : isSpeaking
-            ? "Gemini Speaking..."
+            ? "AI Voice Speaking..."
             : isMuted
               ? "Microphone Muted"
               : "Listening...";
@@ -713,12 +709,12 @@ export function VoiceAssistantPage({
             <span className={`conn-pill${status === "connected" ? " conn-pill--ok" : ""}`}>
               <span className="status-dot" />
               {status === "connected"
-                ? `Connected · ${activeModel}`
+                ? "Connected · AI Voice"
                 : status === "connecting"
                   ? "Connecting..."
                   : status === "reconnecting"
                     ? "Reconnecting..."
-                    : "Ready"}
+                    : "Ready · AI Voice"}
             </span>
             {runningTool && (
               <span className="badge badge--info">
@@ -841,7 +837,7 @@ export function VoiceAssistantPage({
               onClick={() =>
                 onNotify(
                   isSpeaking
-                    ? "Gemini Live is actively speaking (speak to interrupt)"
+                    ? "AI Voice is actively speaking (speak to interrupt)"
                     : "Speaker output ready (24kHz PCM)",
                   "info",
                 )
@@ -880,7 +876,7 @@ export function VoiceAssistantPage({
                   </span>
                   <strong>AI_ShopNow</strong>
                 </div>
-                <span className="voice-time">{latestAi?.timestamp || "Gemini Live"}</span>
+                <span className="voice-time">{latestAi?.timestamp || "AI Voice"}</span>
               </div>
 
               <p className="voice-bubble-ai__text">
@@ -1369,7 +1365,7 @@ export function VoiceAssistantPage({
               <Zap size={16} className="text-purple" />
               <h3 className="panel-card__title">Quick Questions</h3>
             </div>
-            <span className="panel-card__sub">Tap to ask via Gemini Live</span>
+            <span className="panel-card__sub">Tap to ask via AI Voice</span>
           </div>
 
           <div className="quick-q-list">
@@ -1489,7 +1485,7 @@ export function VoiceAssistantPage({
             <select
               value={selectedVoice}
               onChange={(e) => handleVoiceChange(e.target.value)}
-              aria-label="Select Gemini voice"
+              aria-label="Select AI Voice"
             >
               {VOICE_OPTIONS.map((voice) => (
                 <option key={voice} value={voice}>
