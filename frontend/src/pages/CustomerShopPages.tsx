@@ -166,6 +166,7 @@ export function ProductDetailsPage({
   const [selectedColor, setSelectedColor] = useState<string>("");
   const [viewMode, setViewMode] = useState<"3d" | "photos">(preferredViewMode);
   const [quantity, setQuantity] = useState<number>(1);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
 
   useEffect(() => {
     setViewMode(preferredViewMode);
@@ -202,7 +203,7 @@ export function ProductDetailsPage({
     return () => {
       active = false;
     };
-  }, [productId, preferredViewMode]);
+  }, [productId, preferredViewMode, retryNonce]);
 
   if (!productId) {
     return (
@@ -224,9 +225,18 @@ export function ProductDetailsPage({
     return (
       <div className="glass-card section-card">
         <p className="banner-error">{error ?? "Product not found."}</p>
-        <button type="button" className="btn-secondary" onClick={onBackToProducts}>
-          Back to Catalog
-        </button>
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => setRetryNonce((prev) => prev + 1)}
+          >
+            Retry
+          </button>
+          <button type="button" className="btn-secondary" onClick={onBackToProducts}>
+            Back to Catalog
+          </button>
+        </div>
       </div>
     );
   }

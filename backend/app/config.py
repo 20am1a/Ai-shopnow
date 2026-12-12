@@ -88,15 +88,21 @@ class Settings:
     allowed_origin_regex: str | None = None
 
 
+def _normalize_origin(origin: str) -> str:
+    """Normalize an HTTP/WebSocket origin string by removing whitespace and trailing slashes."""
+    return origin.strip().rstrip("/")
+
+
 def is_origin_allowed(origin: str | None, settings: Settings) -> bool:
     """Check whether an HTTP/WebSocket Origin matches ALLOWED_ORIGINS or ALLOWED_ORIGIN_REGEX."""
     if not origin:
         return True
-    if origin in settings.allowed_origins:
+    normalized = _normalize_origin(origin)
+    if normalized in settings.allowed_origins:
         return True
     if settings.allowed_origin_regex:
         try:
-            return bool(re.fullmatch(settings.allowed_origin_regex, origin))
+            return bool(re.fullmatch(settings.allowed_origin_regex, normalized))
         except re.error:
             return False
     return False
@@ -108,8 +114,20 @@ def get_settings() -> Settings:
         "ALLOWED_ORIGINS",
         "http://localhost:5173,http://127.0.0.1:5173",
     )
-    origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
-    raw_origin_regex = (os.getenv("ALLOWED_ORIGIN_REGEX") or "").strip() or None
+    origins = [
+        cleaned
+        for origin in raw_origins.split(",")
+        if (cleaned := _normalize_origin(origin))
+    ]
+    raw_origin_regex_env = os.getenv("ALLOWED_ORIGIN_REGEX")
+    if (
+        raw_origin_regex_env is None
+        and os.getenv("RENDER", "").strip().lower() == "true"
+    ):
+        # Allow Vercel preview/production HTTPS deployments automatically when Render dashboard omits ALLOWED_ORIGIN_REGEX.
+        raw_origin_regex: str | None = r"^https://.*\.vercel\.app$"
+    else:
+        raw_origin_regex = (raw_origin_regex_env or "").strip() or None
     raw_fallbacks = os.getenv(
         "GEMINI_FALLBACK_MODELS",
         "gemini-3.6-flash,gemini-3.5-flash-lite",

@@ -36,9 +36,19 @@ import type {
   UnscannedRetailersResponse,
 } from "../types/operations";
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || "http://localhost:8000"
-).replace(/\/+$/, "");
+export function resolveApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (!raw) {
+    return "http://localhost:8000";
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    return raw;
+  }
+  const scheme = /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(raw) ? "http" : "https";
+  return `${scheme}://${raw}`;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 export function getVoiceWebSocketUrl(options?: {
   voice?: string;
@@ -73,9 +83,12 @@ async function extractErrorMessage(
   fallback: string,
 ): Promise<string> {
   try {
-    const data = (await response.json()) as { detail?: unknown };
+    const data = (await response.json()) as { detail?: unknown; message?: unknown };
     if (typeof data.detail === "string" && data.detail.trim()) {
       return data.detail;
+    }
+    if (typeof data.message === "string" && data.message.trim()) {
+      return data.message;
     }
   } catch {
     // Ignore non-JSON error responses and fall back to status message.
@@ -83,28 +96,88 @@ async function extractErrorMessage(
   return fallback;
 }
 
-async function fetchJson<T>(
+function buildHelpfulNetworkError(path: string, err: unknown): Error {
+  const browserHost =
+    typeof window !== "undefined" ? window.location.hostname : "localhost";
+  const browserOrigin =
+    typeof window !== "undefined" ? window.location.origin : "browser";
+  const isBrowserLocal =
+    browserHost === "localhost" || browserHost === "127.0.0.1";
+  const pointsToLocalApi = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(
+    API_BASE_URL,
+  );
+
+  if (!isBrowserLocal && pointsToLocalApi) {
+    return new Error(
+      `API configuration error: frontend is calling ${API_BASE_URL}${path} instead of your deployed backend. Set VITE_API_BASE_URL in Vercel and redeploy.`,
+    );
+  }
+
+  const rawMsg = err instanceof Error ? err.message : "";
+  if (!rawMsg || /failed to fetch|networkerror|load failed/i.test(rawMsg)) {
+    return new Error(
+      `Unable to reach backend API at ${API_BASE_URL}${path}. Check that the Render server is running and allows CORS from ${browserOrigin} (ALLOWED_ORIGINS / ALLOWED_ORIGIN_REGEX).`,
+    );
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+async function requestJson<T>(
   path: string,
-  params?: Record<string, string | number | undefined>,
+  options: {
+    method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+    body?: unknown;
+    params?: Record<string, string | number | undefined>;
+    fallbackError: string;
+  },
 ): Promise<T> {
-  const url = new URL(`${API_BASE_URL}${path}`);
-  if (params) {
-    Object.entries(params).forEach(([key, value]) => {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const url = new URL(`${API_BASE_URL}${normalizedPath}`);
+  if (options.params) {
+    Object.entries(options.params).forEach(([key, value]) => {
       if (value !== undefined && value !== "") {
         url.searchParams.set(key, String(value));
       }
     });
   }
 
-  const response = await fetch(url.toString(), {
-    method: "GET",
-    headers: { Accept: "application/json" },
-  });
+  let response: Response;
+  try {
+    response = await fetch(url.toString(), {
+      method: options.method,
+      headers: {
+        Accept: "application/json",
+        ...(options.body !== undefined
+          ? { "Content-Type": "application/json" }
+          : {}),
+      },
+      ...(options.body !== undefined
+        ? { body: JSON.stringify(options.body) }
+        : {}),
+    });
+  } catch (err) {
+    throw buildHelpfulNetworkError(normalizedPath, err);
+  }
 
   if (!response.ok) {
-    throw new Error(`Request failed (${response.status}): ${path}`);
+    const detail = await extractErrorMessage(
+      response,
+      `${options.fallbackError} (${response.status}).`,
+    );
+    throw new Error(detail);
   }
   return (await response.json()) as T;
+}
+
+function fetchJson<T>(
+  path: string,
+  params?: Record<string, string | number | undefined>,
+): Promise<T> {
+  return requestJson<T>(path, {
+    method: "GET",
+    params,
+    fallbackError: `Request failed for ${path}`,
+  });
 }
 
 export function fetchHealth(): Promise<HealthResponse> {
@@ -138,25 +211,12 @@ export function fetchDistrictPerformance(
   });
 }
 
-export async function sendChatMessage(message: string): Promise<ChatResponse> {
-  const response = await fetch(`${API_BASE_URL}/chat`, {
+export function sendChatMessage(message: string): Promise<ChatResponse> {
+  return requestJson<ChatResponse>("/chat", {
     method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ message }),
+    body: { message },
+    fallbackError: "Chat request failed",
   });
-
-  if (!response.ok) {
-    const detail = await extractErrorMessage(
-      response,
-      `Chat request failed (${response.status}).`,
-    );
-    throw new Error(detail);
-  }
-
-  return (await response.json()) as ChatResponse;
 }
 
 export function fetchDistributors(
@@ -290,7 +350,7 @@ export function getMediaAssetUrl(relativePath: string | null | undefined): strin
   return `${API_BASE_URL}${normalized}`;
 }
 
-export async function resolveProductMedia(
+export function resolveProductMedia(
   products: Array<{
     id: string;
     title: string;
@@ -298,56 +358,25 @@ export async function resolveProductMedia(
     department: string;
   }>,
 ): Promise<ProductMediaResolveResponse> {
-  const response = await fetch(`${API_BASE_URL}/commerce/media/resolve`, {
+  return requestJson<ProductMediaResolveResponse>("/commerce/media/resolve", {
     method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ products }),
+    body: { products },
+    fallbackError: "Failed to resolve product photos",
   });
-
-  if (!response.ok) {
-    const detail = await extractErrorMessage(
-      response,
-      `Failed to resolve product photos (${response.status}).`,
-    );
-    throw new Error(detail);
-  }
-
-  return (await response.json()) as ProductMediaResolveResponse;
 }
 
-async function sendShopJson<T>(
+function sendShopJson<T>(
   path: string,
   method: "POST" | "PATCH" | "PUT" | "DELETE",
   body?: unknown,
   params?: Record<string, string | number | undefined>,
 ): Promise<T> {
-  const url = new URL(`${API_BASE_URL}${path}`);
-  if (params) {
-    Object.entries(params).forEach(([key, value]) => {
-      if (value !== undefined && value !== "") {
-        url.searchParams.set(key, String(value));
-      }
-    });
-  }
-  const response = await fetch(url.toString(), {
+  return requestJson<T>(path, {
     method,
-    headers: {
-      Accept: "application/json",
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    body,
+    params,
+    fallbackError: "Shopping request failed",
   });
-  if (!response.ok) {
-    const detail = await extractErrorMessage(
-      response,
-      `Shopping request failed (${response.status}).`,
-    );
-    throw new Error(detail);
-  }
-  return (await response.json()) as T;
 }
 
 export function fetchShopProducts(params?: {

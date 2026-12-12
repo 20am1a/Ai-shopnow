@@ -117,3 +117,51 @@ def test_validate_pg_dsn_format_catches_brackets_and_unescaped_at() -> None:
     with pytest.raises(ValueError, match="unencoded '@'"):
         _validate_pg_dsn_format("postgresql://postgres.abc:my@pass@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres")
     _validate_pg_dsn_format("postgresql://postgres.abc:my%40pass@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres")
+
+
+def test_render_environment_allows_vercel_cors_and_strips_trailing_slashes(monkeypatch, tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "cors_ops.db"))
+    monkeypatch.setenv("COMMERCE_DATABASE_PATH", str(tmp_path / "cors_comm.db"))
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("ALLOWED_ORIGIN_REGEX", raising=False)
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://custom-front.example.com/")
+
+    settings = get_settings()
+    assert settings.allowed_origins == ["https://custom-front.example.com"]
+    assert settings.allowed_origin_regex == r"^https://.*\.vercel\.app$"
+    assert is_origin_allowed("https://custom-front.example.com", settings) is True
+    assert is_origin_allowed("https://ai-shopnow-preview.vercel.app", settings) is True
+    assert is_origin_allowed("https://evil.example.net", settings) is False
+
+    test_app = create_app()
+    with TestClient(test_app) as client:
+        pre = client.options(
+            "/shop/products/home-01",
+            headers={
+                "Origin": "https://ai-shopnow-git-main.vercel.app",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert pre.status_code == 200
+        assert pre.headers.get("access-control-allow-origin") == "https://ai-shopnow-git-main.vercel.app"
+
+        prod = client.get(
+            "/shop/products/home-01",
+            headers={"Origin": "https://custom-front.example.com"},
+        )
+        assert prod.status_code == 200
+        assert prod.headers.get("access-control-allow-origin") == "https://custom-front.example.com"
+
+        blocked = client.options(
+            "/shop/cart",
+            headers={
+                "Origin": "https://evil.example.net",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert blocked.status_code == 400
+        assert "access-control-allow-origin" not in blocked.headers

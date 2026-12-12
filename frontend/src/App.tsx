@@ -754,6 +754,18 @@ export function App() {
               Connecting to live AI_ShopNow server (initial startup may take up to 30 seconds)...
             </div>
           )}
+          {!slowWakeBanner && error && activePage !== "products" && (
+            <div className="banner-error" role="alert" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "16px", flexWrap: "wrap" }}>
+              <span>{error}</span>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => void loadWorkspaceData()}
+              >
+                Retry Connection
+              </button>
+            </div>
+          )}
           {activePage === "home" && (
             <CustomerHomePage
               products={shopProducts}
