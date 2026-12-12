@@ -1,0 +1,1086 @@
+import { useCallback, useEffect, useState } from "react";
+
+import {
+  addShopCartItem,
+  cancelShopCheckoutApi,
+  clearShopCartApi,
+  fetchCommerceConnections,
+  fetchCommerceCustomers,
+  fetchCommerceInventory,
+  fetchCommerceOrders,
+  fetchCommerceOverview,
+  fetchCommercePayments,
+  fetchCommerceProducts,
+  fetchCommerceReviews,
+  fetchCommerceSellers,
+  fetchDataConnections,
+  fetchHealth,
+  fetchOverviewAnalytics,
+  fetchShopAdminDashboard,
+  fetchShopCart,
+  fetchShopCategories,
+  fetchShopOrders,
+  fetchShopProducts,
+  fetchShopProfile,
+  placeShopDemoOrderApi,
+  removeShopCartItem,
+  updateShopCartQty,
+  updateShopCartVariantApi,
+  validateShopCheckoutApi,
+} from "./api/client";
+import { CartDrawer } from "./components/commerce/CartDrawer";
+import { Footer } from "./components/layout/Footer";
+import { Sidebar } from "./components/layout/Sidebar";
+import { TopNav } from "./components/layout/TopNav";
+import { ConfirmModal, ToastContainer } from "./components/ui/CommonUi";
+import type { ViewerPresetAngle } from "./components/commerce/ProductViewer3D";
+import { STOREFRONT_CATALOG } from "./data/storefrontCatalog";
+import { AdminDashboardPage } from "./pages/AdminDashboardPage";
+import { AiChatPage } from "./pages/AiChatPage";
+import { CommerceOverviewPage } from "./pages/CommerceOverviewPage";
+import {
+  CommerceAnalyticsPage,
+  CommerceCustomersPage,
+  CommerceInventoryPage,
+  CommerceOrdersPage,
+  CommercePaymentsPage,
+  CommerceReviewsPage,
+  CommerceSellersPage,
+} from "./pages/CommercePages";
+import { CustomerHomePage } from "./pages/CustomerHomePage";
+import {
+  CategoriesPage,
+  CheckoutPage,
+  CustomerProfilePage,
+  MyOrdersPage,
+  OrderTrackingPage,
+  ProductDetailsPage,
+  ShoppingCartPage,
+} from "./pages/CustomerShopPages";
+import { ProductsStorefrontPage } from "./pages/ProductsStorefrontPage";
+import { DataConnectionsPage, SettingsPage } from "./pages/SystemPages";
+import { VoiceAssistantPage } from "./pages/VoiceAssistantPage";
+import type {
+  CommerceConnectionsResponse,
+  CommerceCustomersResponse,
+  CommerceInventoryResponse,
+  CommerceOrdersResponse,
+  CommerceOverviewResponse,
+  CommercePaymentsResponse,
+  CommerceProductsResponse,
+  CommerceReviewsResponse,
+  CommerceSellersResponse,
+  ShopAdminDashboardResponse,
+  ShopCartSummary,
+  ShopCategoriesResponse,
+  ShopCustomerProfile,
+  ShopDemoOrder,
+  ShopProduct,
+  ShopValidateCheckoutResponse,
+} from "./types/commerce";
+import type {
+  ConfirmDialogState,
+  PageId,
+  ThemeMode,
+  ToastItem,
+} from "./types/navigation";
+import type {
+  DataConnectionsResponse,
+  HealthResponse,
+  OverviewAnalyticsResponse,
+} from "./types/operations";
+import type { VoiceUiEvent } from "./types/voice";
+
+const THEME_STORAGE_KEY = "aishopnow_theme_v1";
+const VOICE_STORAGE_KEY = "aishopnow_voice";
+const LANG_STORAGE_KEY = "aishopnow_language";
+
+const ADMIN_PAGES = new Set<PageId>([
+  "admin",
+  "overview",
+  "orders",
+  "customers",
+  "sellers",
+  "payments",
+  "reviews",
+  "inventory",
+  "insights",
+  "chat",
+  "connections",
+  "settings",
+]);
+
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage read restrictions.
+  }
+  return "light";
+}
+
+function getStoredValue(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function createToastId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const OFFLINE_CATALOG_FALLBACK: ShopProduct[] = STOREFRONT_CATALOG.map((item) => ({
+  id: item.id,
+  title: item.title,
+  brand: item.brand,
+  department: item.audience,
+  category: item.category,
+  subcategory: item.category,
+  olist_category: item.olistCategory,
+  price: item.price,
+  mrp: item.mrp,
+  discount_percent: item.discountPercent,
+  rating: item.rating,
+  review_count: item.reviewCount,
+  sizes: item.sizes,
+  tag: item.tag,
+  fabric_or_spec: item.fabricOrSpec,
+  delivery_note: item.deliveryNote,
+  description: item.description,
+  image_url: item.defaultImage,
+  simulated_stock_qty: 20,
+  reorder_level: 8,
+  in_stock: true,
+  low_stock: false,
+  is_simulated_stock: true,
+}));
+
+export function App() {
+  const [activePage, setActivePage] = useState<PageId>("home");
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [globalSearch, setGlobalSearch] = useState("");
+  const [selectedTopCategory, setSelectedTopCategory] = useState("All");
+  const [selectedSubcategory, setSelectedSubcategory] = useState<string | null>(null);
+  const [selectedProductId, setSelectedProductId] = useState<string | null>("home-01");
+  const [preferredViewMode, setPreferredViewMode] = useState<"3d" | "photos">("3d");
+  const [viewerAutoRotate, setViewerAutoRotate] = useState<boolean>(true);
+  const [viewerPresetSignal, setViewerPresetSignal] = useState<{
+    preset: ViewerPresetAngle;
+    nonce: number;
+  } | null>(null);
+  const [viewerZoomSignal, setViewerZoomSignal] = useState<{
+    direction: "in" | "out";
+    nonce: number;
+  } | null>(null);
+  const [voiceColorSelection, setVoiceColorSelection] = useState<{
+    productId: string;
+    color: string;
+    nonce: number;
+  } | null>(null);
+  const [trackOrderCode, setTrackOrderCode] = useState<string | null>(null);
+  const [initialVoicePrompt, setInitialVoicePrompt] = useState<string | null>(null);
+
+  const [shopProducts, setShopProducts] = useState<ShopProduct[]>(OFFLINE_CATALOG_FALLBACK);
+  const [shopCategories, setShopCategories] = useState<ShopCategoriesResponse | null>(null);
+  const [shopCart, setShopCart] = useState<ShopCartSummary | null>(null);
+  const [shopOrders, setShopOrders] = useState<ShopDemoOrder[]>([]);
+  const [shopProfile, setShopProfile] = useState<ShopCustomerProfile | null>(null);
+  const [adminDashboard, setAdminDashboard] =
+    useState<ShopAdminDashboardResponse | null>(null);
+  const [pendingCheckout, setPendingCheckout] =
+    useState<ShopValidateCheckoutResponse | null>(null);
+  const [lastPlacedOrder, setLastPlacedOrder] = useState<ShopDemoOrder | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [cartOpen, setCartOpen] = useState(false);
+
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(() =>
+    getStoredValue(LANG_STORAGE_KEY, "English"),
+  );
+  const [selectedVoice, setSelectedVoice] = useState<string>(() =>
+    getStoredValue(VOICE_STORAGE_KEY, "Puck"),
+  );
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [confirmDialog, setConfirmDialog] =
+    useState<ConfirmDialogState | null>(null);
+
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [apiConnected, setApiConnected] = useState(false);
+
+  const [commerceOverview, setCommerceOverview] =
+    useState<CommerceOverviewResponse | null>(null);
+  const [commerceProducts, setCommerceProducts] =
+    useState<CommerceProductsResponse | null>(null);
+  const [commerceOrders, setCommerceOrders] =
+    useState<CommerceOrdersResponse | null>(null);
+  const [commerceCustomers, setCommerceCustomers] =
+    useState<CommerceCustomersResponse | null>(null);
+  const [commerceSellers, setCommerceSellers] =
+    useState<CommerceSellersResponse | null>(null);
+  const [commercePayments, setCommercePayments] =
+    useState<CommercePaymentsResponse | null>(null);
+  const [commerceReviews, setCommerceReviews] =
+    useState<CommerceReviewsResponse | null>(null);
+  const [commerceInventory, setCommerceInventory] =
+    useState<CommerceInventoryResponse | null>(null);
+  const [commerceConnections, setCommerceConnections] =
+    useState<CommerceConnectionsResponse | null>(null);
+
+  const [legacyAnalytics, setLegacyAnalytics] =
+    useState<OverviewAnalyticsResponse | null>(null);
+  const [legacyConnections, setLegacyConnections] =
+    useState<DataConnectionsResponse | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [slowWakeBanner, setSlowWakeBanner] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const notify = useCallback(
+    (title: string, tone: "success" | "info" | "error" = "info") => {
+      const id = createToastId();
+      setToasts((prev) => [...prev.slice(-3), { id, title, tone }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 3600);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage write restrictions.
+    }
+  }, [theme]);
+
+  const handleChangeLanguage = useCallback((lang: string) => {
+    setSelectedLanguage(lang);
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // Ignore storage write restrictions.
+    }
+  }, []);
+
+  const handleChangeVoice = useCallback((voice: string) => {
+    setSelectedVoice(voice);
+    try {
+      localStorage.setItem(VOICE_STORAGE_KEY, voice);
+    } catch {
+      // Ignore storage write restrictions.
+    }
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  }, []);
+
+  const refreshShoppingState = useCallback(async () => {
+    try {
+      const [productsRes, catsRes, cartRes, ordersRes, profileRes, adminRes] =
+        await Promise.all([
+          fetchShopProducts({ limit: 100 }),
+          fetchShopCategories(),
+          fetchShopCart("default"),
+          fetchShopOrders("default"),
+          fetchShopProfile("default"),
+          fetchShopAdminDashboard(),
+        ]);
+      setShopProducts(productsRes.items);
+      setShopCategories(catsRes);
+      setShopCart(cartRes);
+      setShopOrders(ordersRes.orders);
+      setShopProfile(profileRes);
+      setAdminDashboard(adminRes);
+    } catch {
+      // Soft fail cleanly during offline periods.
+    }
+  }, []);
+
+  const loadCommerceDateFilter = useCallback(
+    async (startDate?: string, endDate?: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetchCommerceOverview(startDate, endDate);
+        setCommerceOverview(res);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to load commerce analytics",
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [],
+  );
+
+  const loadWorkspaceData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    const wakeTimer = window.setTimeout(() => setSlowWakeBanner(true), 2500);
+
+    try {
+      const [healthRes] = await Promise.all([
+        fetchHealth(),
+        refreshShoppingState(),
+      ]);
+      setHealth(healthRes);
+      setApiConnected(healthRes.status === "ok");
+      setSlowWakeBanner(false);
+      setLoading(false);
+
+      // Load Admin/Olist analytics asynchronously so customer storefront renders immediately.
+      void Promise.all([
+        fetchCommerceOverview(),
+        fetchCommerceProducts({ limit: 50 }),
+        fetchCommerceOrders({ limit: 50 }),
+        fetchCommerceCustomers({ limit: 50 }),
+        fetchCommerceSellers({ limit: 50 }),
+        fetchCommercePayments({ limit: 50 }),
+        fetchCommerceReviews({ limit: 50 }),
+        fetchCommerceInventory({ limit: 50 }),
+        fetchCommerceConnections(),
+        fetchOverviewAnalytics(),
+        fetchDataConnections(),
+      ])
+        .then(
+          ([
+            overviewRes,
+            productsRes,
+            ordersRes,
+            customersRes,
+            sellersRes,
+            paymentsRes,
+            reviewsRes,
+            inventoryRes,
+            commConnRes,
+            legacyAnalyticsRes,
+            legacyConnRes,
+          ]) => {
+            setCommerceOverview(overviewRes);
+            setCommerceProducts(productsRes);
+            setCommerceOrders(ordersRes);
+            setCommerceCustomers(customersRes);
+            setCommerceSellers(sellersRes);
+            setCommercePayments(paymentsRes);
+            setCommerceReviews(reviewsRes);
+            setCommerceInventory(inventoryRes);
+            setCommerceConnections(commConnRes);
+            setLegacyAnalytics(legacyAnalyticsRes);
+            setLegacyConnections(legacyConnRes);
+          },
+        )
+        .catch(() => {
+          // Admin portal views retry cleanly when opened.
+        });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to the FastAPI backend";
+      setApiConnected(false);
+      setError(msg);
+      setLoading(false);
+    } finally {
+      window.clearTimeout(wakeTimer);
+      setSlowWakeBanner(false);
+    }
+  }, [refreshShoppingState]);
+
+  useEffect(() => {
+    void loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
+  const handleTestHealth = useCallback(async () => {
+    try {
+      const nextHealth = await fetchHealth();
+      setHealth(nextHealth);
+      setApiConnected(nextHealth.status === "ok");
+      notify(
+        `Backend healthy (${shopProducts.length} catalog SKUs · ${nextHealth.tables.retailers} legacy rows)`,
+        "success",
+      );
+    } catch (err) {
+      setApiConnected(false);
+      notify(
+        err instanceof Error ? err.message : "Backend health check failed",
+        "error",
+      );
+    }
+  }, [notify, shopProducts.length]);
+
+  const handleSelectPage = useCallback(
+    (page: PageId) => {
+      setActivePage(page);
+      setGlobalSearch("");
+      if (
+        page === "cart" ||
+        page === "checkout" ||
+        page === "my_orders" ||
+        page === "admin"
+      ) {
+        void refreshShoppingState();
+      }
+    },
+    [refreshShoppingState],
+  );
+
+  const handleSelectCategoryAndBrowse = useCallback(
+    (category: string, subcategory: string | null = null) => {
+      setSelectedTopCategory(category);
+      setSelectedSubcategory(subcategory);
+      setActivePage("products");
+    },
+    [],
+  );
+
+  const handleOpenProduct = useCallback((productId: string) => {
+    setSelectedProductId(productId);
+    setActivePage("product_detail");
+  }, []);
+
+  const handleTrackOrder = useCallback((orderCode: string) => {
+    setTrackOrderCode(orderCode);
+    setActivePage("order_tracking");
+  }, []);
+
+  const handleStartVoicePrompt = useCallback((prompt: string) => {
+    setInitialVoicePrompt(prompt);
+    setActivePage("voice");
+  }, []);
+
+  const handleAddProductToCart = useCallback(
+    async (
+      product: ShopProduct,
+      variant?: string,
+      quantity = 1,
+      color?: string,
+    ) => {
+      try {
+        const res = await addShopCartItem({
+          session_id: "default",
+          product_id: product.id,
+          quantity,
+          selected_variant: variant || product.sizes[0] || "Standard",
+          selected_color: color || product.colors?.[0],
+        });
+        setShopCart(res.cart);
+        setPendingCheckout(null);
+        notify(res.message, "success");
+        return true;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Could not add item to cart",
+          "error",
+        );
+        return false;
+      }
+    },
+    [notify],
+  );
+
+  const handleBuyNow = useCallback(
+    async (
+      product: ShopProduct,
+      variant?: string,
+      quantity = 1,
+      color?: string,
+    ) => {
+      const ok = await handleAddProductToCart(product, variant, quantity, color);
+      if (ok) {
+        setActivePage("checkout");
+      }
+    },
+    [handleAddProductToCart],
+  );
+
+  const handleUpdateShopCartQty = useCallback(
+    async (
+      productId: string,
+      quantity: number,
+      variant: string,
+      color?: string,
+    ) => {
+      try {
+        const res = await updateShopCartQty({
+          session_id: "default",
+          product_id: productId,
+          quantity,
+          selected_variant: variant,
+          selected_color: color,
+        });
+        setShopCart(res.cart);
+        setPendingCheckout(null);
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Failed to update cart quantity",
+          "error",
+        );
+      }
+    },
+    [notify],
+  );
+
+  const handleUpdateShopCartVariant = useCallback(
+    async (
+      productId: string,
+      newSize: string | undefined,
+      newColor: string | undefined,
+      currentVariant: string,
+      currentColor?: string,
+    ) => {
+      try {
+        const res = await updateShopCartVariantApi({
+          session_id: "default",
+          product_id: productId,
+          new_size: newSize,
+          new_color: newColor,
+          current_variant: currentVariant,
+          current_color: currentColor,
+        });
+        setShopCart(res.cart);
+        setPendingCheckout(null);
+        notify(res.message, "success");
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Failed to update variant",
+          "error",
+        );
+      }
+    },
+    [notify],
+  );
+
+  const handleRemoveShopCartItem = useCallback(
+    async (productId: string, variant: string, color?: string) => {
+      try {
+        const res = await removeShopCartItem(productId, variant, color, "default");
+        setShopCart(res.cart);
+        setPendingCheckout(null);
+        notify(res.message, "info");
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Failed to remove item",
+          "error",
+        );
+      }
+    },
+    [notify],
+  );
+
+  const handleClearShopCart = useCallback(async () => {
+    try {
+      const next = await clearShopCartApi("default");
+      setShopCart(next);
+      setPendingCheckout(null);
+      notify("Shopping cart cleared", "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to clear cart", "error");
+    }
+  }, [notify]);
+
+  const handleValidateCheckout = useCallback(
+    async (customerName: string, customerPhone: string, deliveryAddress: string) => {
+      setCheckoutBusy(true);
+      setLastPlacedOrder(null);
+      try {
+        const res = await validateShopCheckoutApi({
+          session_id: "default",
+          customer_name: customerName,
+          customer_phone: customerPhone,
+          delivery_address: deliveryAddress,
+        });
+        setPendingCheckout(res);
+        notify("Order summary validated — please review and confirm below", "info");
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Checkout validation failed",
+          "error",
+        );
+      } finally {
+        setCheckoutBusy(false);
+      }
+    },
+    [notify],
+  );
+
+  const handleConfirmDemoOrder = useCallback(
+    async (checkoutId: string) => {
+      setCheckoutBusy(true);
+      try {
+        const res = await placeShopDemoOrderApi({
+          session_id: "default",
+          checkout_id: checkoutId,
+          confirmed: true,
+          language_used: selectedLanguage,
+        });
+        setPendingCheckout(null);
+        setLastPlacedOrder(res.order);
+        await refreshShoppingState();
+        notify(res.message, "success");
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Could not place demo order",
+          "error",
+        );
+      } finally {
+        setCheckoutBusy(false);
+      }
+    },
+    [notify, refreshShoppingState, selectedLanguage],
+  );
+
+  const handleCancelCheckout = useCallback(
+    async (checkoutId?: string) => {
+      setCheckoutBusy(true);
+      try {
+        const res = await cancelShopCheckoutApi({
+          session_id: "default",
+          checkout_id: checkoutId,
+        });
+        setPendingCheckout(null);
+        setShopCart(res.cart);
+        notify(res.message, "info");
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : "Failed to cancel checkout",
+          "error",
+        );
+      } finally {
+        setCheckoutBusy(false);
+      }
+    },
+    [notify],
+  );
+
+  const handleUiControlEvent = useCallback(
+    (evt: VoiceUiEvent) => {
+      if (evt.kind !== "viewer_control") return;
+      if (evt.action === "open_cart") {
+        if (evt.cart) setShopCart(evt.cart);
+        setCartOpen(true);
+        return;
+      }
+      if (!evt.product) return;
+      setSelectedProductId(evt.product.id);
+      if (evt.action === "photos") {
+        setPreferredViewMode("photos");
+      } else if (evt.action === "open_3d" || evt.action === "rotate") {
+        setPreferredViewMode(evt.product.model_3d_url ? "3d" : "photos");
+        if (evt.action === "rotate") setViewerAutoRotate(true);
+      } else if (evt.action === "stop_rotate") {
+        setViewerAutoRotate(false);
+      } else if (evt.action === "angle_front") {
+        setViewerPresetSignal({ preset: "front", nonce: Date.now() });
+      } else if (evt.action === "angle_side") {
+        setViewerPresetSignal({ preset: "side", nonce: Date.now() });
+      } else if (evt.action === "angle_back") {
+        setViewerPresetSignal({ preset: "back", nonce: Date.now() });
+      } else if (evt.action === "angle_top") {
+        setViewerPresetSignal({ preset: "top", nonce: Date.now() });
+      } else if (evt.action === "reset_view") {
+        setViewerPresetSignal({ preset: "reset", nonce: Date.now() });
+      } else if (evt.action === "zoom_in") {
+        setViewerZoomSignal({ direction: "in", nonce: Date.now() });
+      } else if (evt.action === "zoom_out") {
+        setViewerZoomSignal({ direction: "out", nonce: Date.now() });
+      }
+      if (evt.selected_color) {
+        setVoiceColorSelection({
+          productId: evt.product.id,
+          color: evt.selected_color,
+          nonce: Date.now(),
+        });
+      }
+    },
+    [],
+  );
+
+  const cartCount = shopCart?.item_count ?? 0;
+  const lowStockItems =
+    commerceInventory?.items.filter((item) => item.below_reorder) ?? [];
+  const combinedLowStockCount =
+    adminDashboard?.storefront_metrics.low_stock_count ?? lowStockItems.length;
+  const isAdminView = ADMIN_PAGES.has(activePage);
+
+  return (
+    <div className={isAdminView ? "saas-shell" : "shop-shell"}>
+      {isAdminView && (
+        <Sidebar
+          activePage={activePage}
+          onSelectPage={handleSelectPage}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+          lowStockCount={combinedLowStockCount}
+          cartCount={cartCount}
+        />
+      )}
+
+      <div className={isAdminView ? "saas-main" : "shop-main"}>
+        <TopNav
+          activePage={activePage}
+          isAdminView={isAdminView}
+          onSelectPage={handleSelectPage}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          globalSearch={globalSearch}
+          onChangeGlobalSearch={setGlobalSearch}
+          selectedTopCategory={selectedTopCategory}
+          onSelectCategoryAndBrowse={(cat) => handleSelectCategoryAndBrowse(cat, null)}
+          selectedLanguage={selectedLanguage}
+          onChangeLanguage={handleChangeLanguage}
+          cartCount={cartCount}
+          onOpenCart={() => setCartOpen(true)}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          customerName={shopProfile?.full_name ?? "Aarav Sharma"}
+        />
+
+        <main className={isAdminView ? "saas-content" : "shop-content"} key={activePage}>
+          {slowWakeBanner && !apiConnected && (
+            <div className="glass-inset wake-notice" role="status">
+              Connecting to live AI_ShopNow server (initial startup may take up to 30 seconds)...
+            </div>
+          )}
+          {activePage === "home" && (
+            <CustomerHomePage
+              products={shopProducts}
+              categories={shopCategories?.categories ?? []}
+              selectedLanguage={selectedLanguage}
+              onChangeLanguage={handleChangeLanguage}
+              onNavigate={handleSelectPage}
+              onBrowseCategory={(cat) => handleSelectCategoryAndBrowse(cat, null)}
+              onOpenProduct={handleOpenProduct}
+              onAddToCart={(product, variant, color) =>
+                void handleAddProductToCart(product, variant, 1, color)
+              }
+              onBuyNow={(product, variant, color) =>
+                void handleBuyNow(product, variant, 1, color)
+              }
+              onStartVoicePrompt={handleStartVoicePrompt}
+            />
+          )}
+
+          {activePage === "products" && (
+            <ProductsStorefrontPage
+              products={shopProducts}
+              olistData={commerceProducts}
+              loading={loading}
+              error={error}
+              globalSearch={globalSearch}
+              onChangeSearch={setGlobalSearch}
+              selectedTopCategory={selectedTopCategory}
+              selectedSubcategory={selectedSubcategory}
+              onChangeCategory={handleSelectCategoryAndBrowse}
+              onOpenProduct={handleOpenProduct}
+              onAddToCart={(product, variant, color) =>
+                void handleAddProductToCart(product, variant, 1, color)
+              }
+              onBuyNow={(product, variant, color) =>
+                void handleBuyNow(product, variant, 1, color)
+              }
+              onRetry={() => void loadWorkspaceData()}
+              onNotify={notify}
+            />
+          )}
+
+          {activePage === "categories" && (
+            <CategoriesPage
+              categoriesData={shopCategories}
+              onSelectCategoryFilter={(cat, sub) =>
+                handleSelectCategoryAndBrowse(cat, sub ?? null)
+              }
+            />
+          )}
+
+          {activePage === "product_detail" && (
+            <ProductDetailsPage
+              productId={selectedProductId}
+              onBackToProducts={() => handleSelectPage("products")}
+              onOpenProduct={handleOpenProduct}
+              onAddToCart={(p, v, qty, clr) =>
+                void handleAddProductToCart(p, v, qty, clr)
+              }
+              onBuyNow={(p, v, qty, clr) =>
+                void handleBuyNow(p, v, qty, clr)
+              }
+              onNavigateVoice={() => handleSelectPage("voice")}
+              preferredViewMode={preferredViewMode}
+              viewerAutoRotate={viewerAutoRotate}
+              viewerPresetSignal={viewerPresetSignal}
+              viewerZoomSignal={viewerZoomSignal}
+              voiceColorSelection={voiceColorSelection}
+            />
+          )}
+
+          {activePage === "cart" && (
+            <ShoppingCartPage
+              cart={shopCart}
+              onUpdateQty={(id, qty, variant, clr) =>
+                void handleUpdateShopCartQty(id, qty, variant, clr)
+              }
+              onUpdateVariant={(id, newSz, newClr, curVar, curClr) =>
+                void handleUpdateShopCartVariant(id, newSz, newClr, curVar, curClr)
+              }
+              onRemoveItem={(id, variant, clr) =>
+                void handleRemoveShopCartItem(id, variant, clr)
+              }
+              onClearCart={() => void handleClearShopCart()}
+              onProceedCheckout={() => handleSelectPage("checkout")}
+              onBrowseProducts={() => handleSelectPage("products")}
+              onOpenVoice={() => handleSelectPage("voice")}
+            />
+          )}
+
+          {activePage === "checkout" && (
+            <CheckoutPage
+              cart={shopCart}
+              profile={shopProfile}
+              pendingCheckout={pendingCheckout}
+              lastPlacedOrder={lastPlacedOrder}
+              busy={checkoutBusy}
+              onValidateCheckout={(name, phone, addr) =>
+                void handleValidateCheckout(name, phone, addr)
+              }
+              onConfirmDemoOrder={(checkoutId) =>
+                void handleConfirmDemoOrder(checkoutId)
+              }
+              onCancelPendingCheckout={(checkoutId) =>
+                void handleCancelCheckout(checkoutId)
+              }
+              onNavigate={handleSelectPage}
+              onTrackOrder={handleTrackOrder}
+            />
+          )}
+
+          {activePage === "my_orders" && (
+            <MyOrdersPage
+              orders={shopOrders}
+              onTrackOrder={handleTrackOrder}
+              onBrowseProducts={() => handleSelectPage("products")}
+            />
+          )}
+
+          {activePage === "order_tracking" && (
+            <OrderTrackingPage
+              initialOrderCode={trackOrderCode}
+              recentOrders={shopOrders}
+            />
+          )}
+
+          {activePage === "profile" && (
+            <CustomerProfilePage
+              profile={shopProfile}
+              onProfileUpdated={(next) => {
+                setShopProfile(next);
+                handleChangeLanguage(next.preferred_language);
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {activePage === "admin" && (
+            <AdminDashboardPage
+              data={adminDashboard}
+              loading={loading}
+              onRefresh={() => void refreshShoppingState()}
+              onTrackOrder={handleTrackOrder}
+              onNotify={notify}
+            />
+          )}
+
+          {activePage === "overview" && (
+            <CommerceOverviewPage
+              overview={commerceOverview}
+              loading={loading}
+              error={error}
+              onRetry={() => void loadWorkspaceData()}
+              onNavigate={handleSelectPage}
+            />
+          )}
+
+          {activePage === "orders" && (
+            <CommerceOrdersPage
+              data={commerceOrders}
+              loading={loading}
+              error={error}
+              globalSearch={globalSearch}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activePage === "customers" && (
+            <CommerceCustomersPage
+              data={commerceCustomers}
+              loading={loading}
+              error={error}
+              globalSearch={globalSearch}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activePage === "sellers" && (
+            <CommerceSellersPage
+              data={commerceSellers}
+              loading={loading}
+              error={error}
+              globalSearch={globalSearch}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activePage === "payments" && (
+            <CommercePaymentsPage
+              data={commercePayments}
+              loading={loading}
+              error={error}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activePage === "reviews" && (
+            <CommerceReviewsPage
+              data={commerceReviews}
+              loading={loading}
+              error={error}
+              globalSearch={globalSearch}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activePage === "inventory" && (
+            <CommerceInventoryPage
+              data={commerceInventory}
+              loading={loading}
+              error={error}
+              globalSearch={globalSearch}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activePage === "insights" && (
+            <CommerceAnalyticsPage
+              overview={commerceOverview}
+              loading={loading}
+              error={error}
+              onApplyDateFilter={(startDate, endDate) =>
+                void loadCommerceDateFilter(startDate, endDate)
+              }
+              onRetry={() => void loadCommerceDateFilter()}
+            />
+          )}
+
+          {activePage === "voice" && (
+            <VoiceAssistantPage
+              kpis={legacyAnalytics?.kpis ?? null}
+              selectedLanguage={selectedLanguage}
+              onChangeLanguage={handleChangeLanguage}
+              selectedVoice={selectedVoice}
+              onChangeVoice={handleChangeVoice}
+              onNotify={notify}
+              onRequestConfirm={setConfirmDialog}
+              cart={shopCart}
+              catalogCount={shopProducts.length}
+              demoOrdersCount={shopOrders.length}
+              initialVoicePrompt={initialVoicePrompt}
+              onClearInitialPrompt={() => setInitialVoicePrompt(null)}
+              onOpenProduct={handleOpenProduct}
+              onAddProductToCart={(p, variant, clr) =>
+                void handleAddProductToCart(p, variant, 1, clr)
+              }
+              onBuyNowProduct={(p, variant, clr) =>
+                void handleBuyNow(p, variant, 1, clr)
+              }
+              onSyncShoppingState={() => void refreshShoppingState()}
+              onTrackOrder={handleTrackOrder}
+              onNavigate={handleSelectPage}
+              onUiControlEvent={handleUiControlEvent}
+            />
+          )}
+
+          {activePage === "chat" && (
+            <AiChatPage
+              analytics={legacyAnalytics}
+              onNotify={notify}
+              onRequestConfirm={setConfirmDialog}
+            />
+          )}
+
+          {activePage === "connections" && (
+            <DataConnectionsPage
+              data={legacyConnections}
+              commerceConnections={commerceConnections}
+              loading={loading}
+              error={error}
+              onRetry={() => void loadWorkspaceData()}
+              onNotify={notify}
+            />
+          )}
+
+          {activePage === "settings" && (
+            <SettingsPage
+              theme={theme}
+              onToggleTheme={handleToggleTheme}
+              defaultLanguage={selectedLanguage}
+              onChangeLanguage={handleChangeLanguage}
+              defaultVoice={selectedVoice}
+              onChangeVoice={handleChangeVoice}
+              health={health}
+              apiConnected={apiConnected}
+              onTestConnection={handleTestHealth}
+              onNotify={notify}
+            />
+          )}
+        </main>
+
+        {!isAdminView && (
+          <Footer
+            onSelectPage={handleSelectPage}
+            onBrowseCategory={(cat) => handleSelectCategoryAndBrowse(cat, null)}
+          />
+        )}
+      </div>
+
+      <CartDrawer
+        open={cartOpen}
+        cart={shopCart}
+        onClose={() => setCartOpen(false)}
+        onUpdateQty={(id, qty, variant, clr) =>
+          void handleUpdateShopCartQty(id, qty, variant, clr)
+        }
+        onRemoveItem={(id, variant, clr) =>
+          void handleRemoveShopCartItem(id, variant, clr)
+        }
+        onClearCart={() => void handleClearShopCart()}
+        onGoToCartPage={() => handleSelectPage("cart")}
+        onGoToCheckout={() => handleSelectPage("checkout")}
+      />
+
+      <ToastContainer
+        toasts={toasts}
+        onDismiss={(id) =>
+          setToasts((prev) => prev.filter((item) => item.id !== id))
+        }
+      />
+
+      <ConfirmModal
+        dialog={confirmDialog}
+        onCancel={() => setConfirmDialog(null)}
+      />
+    </div>
+  );
+}
+
+export default App;

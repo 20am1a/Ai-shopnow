@@ -1,0 +1,53 @@
+# Python environments & caches
+.venv/
+venv/
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Environment variables & secrets (keep .env.example templates only)
+.env
+*.env
+.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+backend/.env
+frontend/.env
+*.local
+*.pem
+*.key
+
+# Local SQLite databases, raw/private CSVs, local data caches & logs
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.csv
+*.log
+*.zip
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+backend/data/*.db-journal
+backend/data/*.sqlite
+backend/data/raw/
+backend/data/reports/
+backend/data/product_images/
+
+# Node / Frontend / Deployment builds
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.vercel/
+.DS_Store
+Thumbs.db
+
+# Local starter notes & standalone guide exports
+ANTIGRAVITY_PROMPT.txt
+VOICEOPS_COMPLETE_GUIDE.md
+VOICEOPS_COMPLETE_GUIDE.docx
