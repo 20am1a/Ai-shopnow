@@ -91,6 +91,7 @@ import type {
   OverviewAnalyticsResponse,
 } from "./types/operations";
 import type { VoiceUiEvent } from "./types/voice";
+import { unlockAudioForMobileGesture } from "./audio/voiceAudio";
 import {
   deriveVoiceDisplayAction,
   getReconnectDelayMs,
@@ -455,9 +456,20 @@ export function App() {
         void loadWorkspaceData();
       }
     };
+    // Keep the backend warm while the shopper tab stays active so voice connects under ~2s.
+    const keepAliveTimer = window.setInterval(() => {
+      if (
+        document.visibilityState === "visible" &&
+        apiConnectedRef.current &&
+        !isConnectingRef.current
+      ) {
+        void fetchHealth(5000).catch(() => undefined);
+      }
+    }, 4 * 60 * 1000);
     window.addEventListener("focus", retryIfOffline);
     window.addEventListener("online", retryIfOffline);
     return () => {
+      window.clearInterval(keepAliveTimer);
       window.removeEventListener("focus", retryIfOffline);
       window.removeEventListener("online", retryIfOffline);
       if (retryTimerRef.current !== null) {
@@ -492,6 +504,10 @@ export function App() {
   }, [notify, shopProducts.length]);
 
   const openVoiceOnCurrentPage = useCallback((prompt?: string) => {
+    unlockAudioForMobileGesture();
+    if (!apiConnectedRef.current) {
+      void fetchHealth(5000).catch(() => undefined);
+    }
     if (prompt) {
       setInitialVoicePrompt(prompt);
     }

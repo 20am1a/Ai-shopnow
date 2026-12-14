@@ -10,6 +10,7 @@ All 13 registered tools obey:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -305,9 +306,9 @@ def _sync_cart_context(context: ShoppingVoiceSessionContext | None, cart: dict[s
         ]
 
 
-def get_shopping_live_tool_declarations() -> list[types.Tool]:
-    """Return Gemini Live Tool schema containing all 13 shopping and safe checkout functions."""
-    return [
+@lru_cache(maxsize=1)
+def _cached_shopping_tools_tuple() -> tuple[types.Tool, ...]:
+    return (
         types.Tool(
             function_declarations=[
                 types.FunctionDeclaration(
@@ -576,8 +577,13 @@ def get_shopping_live_tool_declarations() -> list[types.Tool]:
                     ),
                 ),
             ]
-        )
-    ]
+        ),
+    )
+
+
+def get_shopping_live_tool_declarations() -> list[types.Tool]:
+    """Return cached Gemini Live Tool schema containing all registered shopping functions."""
+    return list(_cached_shopping_tools_tuple())
 
 
 def execute_shopping_voice_tool(

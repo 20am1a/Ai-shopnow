@@ -167,14 +167,25 @@ def _merge_transcript_chunk(buffer_text: str, chunk: str) -> str:
     return f"{buffer_text}{chunk}"
 
 
+_LIVE_CLIENT_CACHE: dict[tuple[str, str | None], genai.Client] = {}
+
+
 def _create_live_genai_client(api_key: str, api_version: str | None) -> genai.Client:
-    """Create an async-capable Google Gen AI SDK client for Live sessions."""
-    if api_version:
-        return genai.Client(
+    """Return a cached async-capable Google Gen AI SDK client for faster Live connects."""
+    cache_key = (api_key, api_version)
+    cached = _LIVE_CLIENT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    client = (
+        genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(api_version=api_version),
         )
-    return genai.Client(api_key=api_key)
+        if api_version
+        else genai.Client(api_key=api_key)
+    )
+    _LIVE_CLIENT_CACHE[cache_key] = client
+    return client
 
 
 def build_live_connect_config(

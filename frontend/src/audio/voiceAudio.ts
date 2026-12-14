@@ -7,7 +7,7 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     super();
     this._tail = new Float32Array(0);
     this._pos = 0;
-    this._chunk = new Int16Array(1600);
+    this._chunk = new Int16Array(1280);
     this._chunkIndex = 0;
     this._sumSquares = 0;
   }
@@ -75,6 +75,40 @@ export function getFriendlyMicError(error: unknown): string {
 export interface MicrophoneController {
   setMuted: (muted: boolean) => void;
   stop: () => Promise<void>;
+}
+
+/**
+ * Unlock mobile browser Web Audio playback right inside the user tap gesture
+ * before React opens the voice drawer and starts async setup.
+ */
+export function unlockAudioForMobileGesture(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    return;
+  }
+  try {
+    const ctx = new AudioCtx();
+    const buf = ctx.createBuffer(1, 1, OUTPUT_SAMPLE_RATE);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
+    window.setTimeout(() => {
+      if (ctx.state !== "closed") {
+        void ctx.close().catch(() => undefined);
+      }
+    }, 120);
+  } catch {
+    // Ignore autoplay-restricted unlock errors.
+  }
 }
 
 export async function startMicrophoneCapture(
@@ -208,20 +242,47 @@ export async function startMicrophoneCapture(
   };
 }
 
+export function isMobileAudioDevice(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const ua = navigator.userAgent || "";
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  return typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 1;
+}
+
+export function getOutputGainTarget(isMobile: boolean, boosted: boolean): number {
+  if (isMobile) {
+    return boosted ? 2.9 : 1.65;
+  }
+  return boosted ? 1.8 : 1.15;
+}
+
 export class PcmAudioPlayer {
   private audioContext: AudioContext | null = null;
+  private gainNode: GainNode | null = null;
+  private compressorNode: DynamicsCompressorNode | null = null;
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
   private turnEnded = true;
+  private volumeBoosted: boolean;
   private readonly onSpeakingChange: (speaking: boolean) => void;
   private readonly onLevel: (level: number) => void;
 
   constructor(
     onSpeakingChange: (speaking: boolean) => void,
     onLevel: (level: number) => void,
+    options?: { boosted?: boolean },
   ) {
     this.onSpeakingChange = onSpeakingChange;
     this.onLevel = onLevel;
+    this.volumeBoosted = options?.boosted ?? true;
+  }
+
+  private getTargetGain(): number {
+    return getOutputGainTarget(isMobileAudioDevice(), this.volumeBoosted);
   }
 
   private ensureContext(): AudioContext {
@@ -232,11 +293,45 @@ export class PcmAudioPlayer {
       } catch {
         this.audioContext = new AudioCtx();
       }
+      this.gainNode = null;
+      this.compressorNode = null;
     }
-    if (this.audioContext.state === "suspended") {
-      void this.audioContext.resume();
+
+    const ctx = this.audioContext;
+    if (!this.gainNode || !this.compressorNode) {
+      const gain = ctx.createGain();
+      gain.gain.value = this.getTargetGain();
+
+      // Dynamic limiter lets us boost quiet phone speaker output without harsh clipping.
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -16;
+      compressor.knee.value = 14;
+      compressor.ratio.value = 8;
+      compressor.attack.value = 0.003;
+      compressor.release.value = 0.16;
+
+      gain.connect(compressor);
+      compressor.connect(ctx.destination);
+      this.gainNode = gain;
+      this.compressorNode = compressor;
     }
-    return this.audioContext;
+
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
+    return ctx;
+  }
+
+  setVolumeBoost(boosted: boolean): void {
+    this.volumeBoosted = boosted;
+    if (this.audioContext && this.gainNode && this.audioContext.state !== "closed") {
+      const target = this.getTargetGain();
+      try {
+        this.gainNode.gain.setValueAtTime(target, this.audioContext.currentTime);
+      } catch {
+        this.gainNode.gain.value = target;
+      }
+    }
   }
 
   async prepare(): Promise<void> {
@@ -268,10 +363,10 @@ export class PcmAudioPlayer {
 
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(ctx.destination);
+    source.connect(this.gainNode ?? ctx.destination);
 
     const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.02, this.nextStartTime);
+    const startAt = Math.max(now + 0.015, this.nextStartTime);
     this.nextStartTime = startAt + audioBuffer.duration;
     this.turnEnded = false;
 
@@ -317,6 +412,14 @@ export class PcmAudioPlayer {
 
   async close(): Promise<void> {
     this.interrupt();
+    try {
+      this.gainNode?.disconnect();
+      this.compressorNode?.disconnect();
+    } catch {
+      // Ignore disconnect errors on shutdown.
+    }
+    this.gainNode = null;
+    this.compressorNode = null;
     if (this.audioContext && this.audioContext.state !== "closed") {
       await this.audioContext.close().catch(() => undefined);
     }

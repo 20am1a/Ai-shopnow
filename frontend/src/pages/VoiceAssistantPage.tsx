@@ -32,7 +32,6 @@ import {
 
 import {
   cancelShopCheckoutApi,
-  fetchHealth,
   getVoiceWebSocketUrl,
   placeShopDemoOrderApi,
 } from "../api/client";
@@ -63,7 +62,7 @@ import type {
 import { formatCurrency } from "../utils/format";
 import {
   deriveVoiceDisplayAction,
-  getReconnectDelayMs,
+  getVoiceConnectRetryDelayMs,
   isCheckoutValidForCart,
   reconcileCartState,
   shouldTriggerProductScroll,
@@ -262,12 +261,17 @@ export function VoiceAssistantPage({
     preferred_size?: string | null;
     preferred_category?: string | null;
   } | null>(null);
+  const [volumeBoosted, setVolumeBoosted] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const micRef = useRef<MicrophoneController | null>(null);
   const playerRef = useRef<PcmAudioPlayer | null>(null);
   const manualStopRef = useRef<boolean>(false);
+  const sessionTokenRef = useRef<number>(0);
+  const wsLiveReadyRef = useRef<boolean>(false);
+  const isMutedRef = useRef<boolean>(false);
+  const volumeBoostedRef = useRef<boolean>(true);
   const reconnectAttemptsRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
@@ -319,6 +323,9 @@ export function VoiceAssistantPage({
   }, [checkoutBanner, effectiveCart]);
 
   const cleanupResources = useCallback(async (sendStopSignal: boolean) => {
+    sessionTokenRef.current += 1;
+    wsLiveReadyRef.current = false;
+    isMutedRef.current = false;
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -392,10 +399,14 @@ export function VoiceAssistantPage({
         setErrorMessage(null);
       }
 
-      await cleanupResources(false);
+      if (wsRef.current || micRef.current || playerRef.current) {
+        await cleanupResources(false);
+      }
+      const mySessionToken = ++sessionTokenRef.current;
+      wsLiveReadyRef.current = false;
       setStatus(isReconnect ? "reconnecting" : "connecting");
-      void fetchHealth(8000).catch(() => undefined);
 
+      // Prepare AudioContext synchronously inside user click gesture so mobile browsers unlock full speaker volume.
       const player = new PcmAudioPlayer(
         (speaking) => {
           setIsSpeaking(speaking);
@@ -408,39 +419,12 @@ export function VoiceAssistantPage({
           speakerLevelRef.current = level;
           setAudioLevel(Math.max(level, micLevelRef.current));
         },
+        { boosted: volumeBoostedRef.current },
       );
       playerRef.current = player;
+      void player.prepare().catch(() => undefined);
 
-      try {
-        await player.prepare();
-      } catch {
-        // Browser will resume context on incoming audio.
-      }
-
-      let mic: MicrophoneController;
-      try {
-        mic = await startMicrophoneCapture(
-          (pcmBuffer) => {
-            const socket = wsRef.current;
-            if (socket && socket.readyState === WebSocket.OPEN) {
-              socket.send(pcmBuffer);
-            }
-          },
-          (level) => {
-            micLevelRef.current = level;
-            setAudioLevel(Math.max(level, speakerLevelRef.current));
-          },
-        );
-        micRef.current = mic;
-      } catch (error) {
-        const friendly = getFriendlyMicError(error);
-        setErrorMessage(friendly);
-        setStatus("error");
-        onNotify(friendly, "error");
-        await cleanupResources(false);
-        return;
-      }
-
+      // Launch WebSocket handshake immediately in parallel with microphone initialization for <2s connect.
       const wsUrl = getVoiceWebSocketUrl({
         voice: voiceToUse,
         language: languageToUse,
@@ -452,6 +436,49 @@ export function VoiceAssistantPage({
       wsRef.current = ws;
 
       let receivedFatalError = false;
+
+      void startMicrophoneCapture(
+        (pcmBuffer) => {
+          const socket = wsRef.current;
+          if (
+            sessionTokenRef.current === mySessionToken &&
+            wsLiveReadyRef.current &&
+            socket &&
+            socket.readyState === WebSocket.OPEN
+          ) {
+            socket.send(pcmBuffer);
+          }
+        },
+        (level) => {
+          micLevelRef.current = level;
+          setAudioLevel(Math.max(level, speakerLevelRef.current));
+        },
+      )
+        .then((mic) => {
+          if (
+            sessionTokenRef.current !== mySessionToken ||
+            manualStopRef.current ||
+            receivedFatalError
+          ) {
+            void mic.stop();
+            return;
+          }
+          micRef.current = mic;
+          if (isMutedRef.current) {
+            mic.setMuted(true);
+          }
+        })
+        .catch(async (error) => {
+          if (sessionTokenRef.current !== mySessionToken) {
+            return;
+          }
+          const friendly = getFriendlyMicError(error);
+          manualStopRef.current = true;
+          setErrorMessage(friendly);
+          setStatus("error");
+          onNotify(friendly, "error");
+          await cleanupResources(false);
+        });
 
       ws.onmessage = (event) => {
         if (event.data instanceof ArrayBuffer) {
@@ -471,6 +498,7 @@ export function VoiceAssistantPage({
 
         if (payload.type === "status") {
           if (payload.status === "connected") {
+            wsLiveReadyRef.current = true;
             reconnectAttemptsRef.current = 0;
             setErrorMessage(null);
             setStatus("connected");
@@ -676,8 +704,9 @@ export function VoiceAssistantPage({
         }
 
         if (reconnectAttemptsRef.current < 5) {
-          const delayMs = getReconnectDelayMs(reconnectAttemptsRef.current);
+          const delayMs = getVoiceConnectRetryDelayMs(reconnectAttemptsRef.current);
           reconnectAttemptsRef.current += 1;
+          wsLiveReadyRef.current = false;
           setStatus("reconnecting");
           setErrorMessage(null);
           reconnectTimerRef.current = window.setTimeout(() => {
@@ -708,6 +737,7 @@ export function VoiceAssistantPage({
 
   function handleToggleMute() {
     const nextMuted = !isMuted;
+    isMutedRef.current = nextMuted;
     setIsMuted(nextMuted);
     micRef.current?.setMuted(nextMuted);
 
@@ -1008,17 +1038,22 @@ export function VoiceAssistantPage({
 
             <button
               type="button"
-              className="round-ctrl-btn"
-              onClick={() =>
+              className={`round-ctrl-btn${volumeBoosted ? " round-ctrl-btn--active" : ""}`}
+              onClick={() => {
+                const next = !volumeBoosted;
+                volumeBoostedRef.current = next;
+                setVolumeBoosted(next);
+                playerRef.current?.setVolumeBoost(next);
                 onNotify(
-                  isSpeaking
-                    ? "AI Voice is actively speaking (speak to interrupt)"
-                    : "Speaker output ready (24kHz PCM)",
+                  next
+                    ? "Phone / Speaker Voice Boost ON (Loud Mode)"
+                    : "Standard Speaker Volume",
                   "info",
-                )
-              }
-              aria-label="Audio output status"
-              title="Speaker output status"
+                );
+              }}
+              aria-pressed={volumeBoosted}
+              aria-label={volumeBoosted ? "Speaker Loud Boost ON" : "Standard Speaker Volume"}
+              title={volumeBoosted ? "Loud Boost ON (Tap to switch to normal)" : "Tap for Loud Phone Boost"}
             >
               <Volume2 size={18} />
             </button>

@@ -1369,6 +1369,12 @@ button:disabled {
   color: var(--accent-warn);
 }
 
+.round-ctrl-btn--active {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--accent-blue);
+}
+
 .stop-square-btn {
   width: 52px;
   height: 44px;

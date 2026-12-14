@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  getOutputGainTarget,
+} from "../src/audio/voiceAudio.ts";
+import {
   deriveVoiceDisplayAction,
   getReconnectDelayMs,
+  getVoiceConnectRetryDelayMs,
   isCheckoutValidForCart,
   reconcileCartState,
   shouldTriggerProductScroll,
@@ -196,4 +200,9 @@ test("Background auto-reconnect backoff stays fast and bounded during cold wake-
   assert.equal(getReconnectDelayMs(1), 2800);
   assert.equal(getReconnectDelayMs(2), 3920);
   assert.ok(getReconnectDelayMs(10) <= 12000);
+
+  assert.equal(getVoiceConnectRetryDelayMs(0), 600);
+  assert.equal(getVoiceConnectRetryDelayMs(1), 1200);
+  assert.ok(getOutputGainTarget(true, true) > getOutputGainTarget(true, false));
+  assert.ok(getOutputGainTarget(true, true) > getOutputGainTarget(false, false));
 });

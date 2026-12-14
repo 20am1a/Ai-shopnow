@@ -166,3 +166,12 @@ export function getReconnectDelayMs(attempt: number): number {
   const safeAttempt = Math.max(0, Math.floor(attempt));
   return Math.min(12000, Math.round(2000 * Math.pow(1.4, safeAttempt)));
 }
+
+/**
+ * Compute fast progressive retry intervals for initial AI Voice WebSocket handshakes.
+ */
+export function getVoiceConnectRetryDelayMs(attempt: number): number {
+  const schedule = [600, 1200, 2000, 3000, 4500];
+  const idx = Math.max(0, Math.min(schedule.length - 1, Math.floor(attempt)));
+  return schedule[idx];
+}
