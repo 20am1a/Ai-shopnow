@@ -93,6 +93,7 @@ import type {
 import type { VoiceUiEvent } from "./types/voice";
 import {
   deriveVoiceDisplayAction,
+  getReconnectDelayMs,
   isCheckoutValidForCart,
   reconcileCartState,
   shouldTriggerProductScroll,
@@ -260,9 +261,16 @@ export function App() {
   const [legacyConnections, setLegacyConnections] =
     useState<DataConnectionsResponse | null>(null);
 
-  const [loading, setLoading] = useState(true);
-  const [slowWakeBanner, setSlowWakeBanner] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryAttemptRef = useRef<number>(0);
+  const adminLoadedRef = useRef<boolean>(false);
+  const isConnectingRef = useRef<boolean>(false);
+  const activePageRef = useRef<PageId>(activePage);
+  activePageRef.current = activePage;
+  const apiConnectedRef = useRef<boolean>(apiConnected);
+  apiConnectedRef.current = apiConnected;
 
   const notify = useCallback(
     (title: string, tone: "success" | "info" | "error" = "info") => {
@@ -315,25 +323,73 @@ export function App() {
 
   const refreshShoppingState = useCallback(async () => {
     try {
-      const [productsRes, catsRes, cartRes, ordersRes, profileRes, adminRes] =
+      const [productsRes, catsRes, cartRes, ordersRes, profileRes] =
         await Promise.all([
           fetchShopProducts({ limit: 100 }),
           fetchShopCategories(),
           fetchShopCart("default"),
           fetchShopOrders("default"),
           fetchShopProfile("default"),
-          fetchShopAdminDashboard(),
         ]);
       setShopProducts(productsRes.items);
       setShopCategories(catsRes);
       setCartSynced(cartRes);
       setShopOrders(ordersRes.orders);
       setShopProfile(profileRes);
-      setAdminDashboard(adminRes);
     } catch {
-      // Soft fail cleanly during offline periods.
+      // Soft fail cleanly while server warms up.
     }
   }, [setCartSynced]);
+
+  const loadAdminWorkspaceData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [
+        adminRes,
+        overviewRes,
+        productsRes,
+        ordersRes,
+        customersRes,
+        sellersRes,
+        paymentsRes,
+        reviewsRes,
+        inventoryRes,
+        commConnRes,
+        legacyAnalyticsRes,
+        legacyConnRes,
+      ] = await Promise.all([
+        fetchShopAdminDashboard(),
+        fetchCommerceOverview(),
+        fetchCommerceProducts({ limit: 50 }),
+        fetchCommerceOrders({ limit: 50 }),
+        fetchCommerceCustomers({ limit: 50 }),
+        fetchCommerceSellers({ limit: 50 }),
+        fetchCommercePayments({ limit: 50 }),
+        fetchCommerceReviews({ limit: 50 }),
+        fetchCommerceInventory({ limit: 50 }),
+        fetchCommerceConnections(),
+        fetchOverviewAnalytics(),
+        fetchDataConnections(),
+      ]);
+      adminLoadedRef.current = true;
+      setAdminDashboard(adminRes);
+      setCommerceOverview(overviewRes);
+      setCommerceProducts(productsRes);
+      setCommerceOrders(ordersRes);
+      setCommerceCustomers(customersRes);
+      setCommerceSellers(sellersRes);
+      setCommercePayments(paymentsRes);
+      setCommerceReviews(reviewsRes);
+      setCommerceInventory(inventoryRes);
+      setCommerceConnections(commConnRes);
+      setLegacyAnalytics(legacyAnalyticsRes);
+      setLegacyConnections(legacyConnRes);
+    } catch {
+      // Admin views allow manual retry without breaking customer browsing.
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   const loadCommerceDateFilter = useCallback(
     async (startDate?: string, endDate?: string) => {
@@ -354,64 +410,26 @@ export function App() {
   );
 
   const loadWorkspaceData = useCallback(async () => {
-    setLoading(true);
+    if (isConnectingRef.current) {
+      return;
+    }
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    isConnectingRef.current = true;
     setError(null);
-    const wakeTimer = window.setTimeout(() => setSlowWakeBanner(true), 2500);
 
     try {
-      const [healthRes] = await Promise.all([
-        fetchHealth(),
-        refreshShoppingState(),
-      ]);
+      const healthRes = await fetchHealth(9000);
       setHealth(healthRes);
       setApiConnected(healthRes.status === "ok");
-      setSlowWakeBanner(false);
-      setLoading(false);
-
-      // Load Admin/Olist analytics asynchronously so customer storefront renders immediately.
-      void Promise.all([
-        fetchCommerceOverview(),
-        fetchCommerceProducts({ limit: 50 }),
-        fetchCommerceOrders({ limit: 50 }),
-        fetchCommerceCustomers({ limit: 50 }),
-        fetchCommerceSellers({ limit: 50 }),
-        fetchCommercePayments({ limit: 50 }),
-        fetchCommerceReviews({ limit: 50 }),
-        fetchCommerceInventory({ limit: 50 }),
-        fetchCommerceConnections(),
-        fetchOverviewAnalytics(),
-        fetchDataConnections(),
-      ])
-        .then(
-          ([
-            overviewRes,
-            productsRes,
-            ordersRes,
-            customersRes,
-            sellersRes,
-            paymentsRes,
-            reviewsRes,
-            inventoryRes,
-            commConnRes,
-            legacyAnalyticsRes,
-            legacyConnRes,
-          ]) => {
-            setCommerceOverview(overviewRes);
-            setCommerceProducts(productsRes);
-            setCommerceOrders(ordersRes);
-            setCommerceCustomers(customersRes);
-            setCommerceSellers(sellersRes);
-            setCommercePayments(paymentsRes);
-            setCommerceReviews(reviewsRes);
-            setCommerceInventory(inventoryRes);
-            setCommerceConnections(commConnRes);
-            setLegacyAnalytics(legacyAnalyticsRes);
-            setLegacyConnections(legacyConnRes);
-          },
-        )
-        .catch(() => {
-          // Admin portal views retry cleanly when opened.
-        });
+      retryAttemptRef.current = 0;
+      setError(null);
+      await refreshShoppingState();
+      if (ADMIN_PAGES.has(activePageRef.current)) {
+        void loadAdminWorkspaceData();
+      }
     } catch (err) {
       const msg =
         err instanceof Error
@@ -419,16 +437,41 @@ export function App() {
           : "Unable to connect to the FastAPI backend";
       setApiConnected(false);
       setError(msg);
-      setLoading(false);
+      const delayMs = getReconnectDelayMs(retryAttemptRef.current);
+      retryAttemptRef.current += 1;
+      retryTimerRef.current = window.setTimeout(() => {
+        void loadWorkspaceData();
+      }, delayMs);
     } finally {
-      window.clearTimeout(wakeTimer);
-      setSlowWakeBanner(false);
+      isConnectingRef.current = false;
+      setLoading(false);
     }
-  }, [refreshShoppingState]);
+  }, [loadAdminWorkspaceData, refreshShoppingState]);
 
   useEffect(() => {
     void loadWorkspaceData();
+    const retryIfOffline = () => {
+      if (!apiConnectedRef.current) {
+        void loadWorkspaceData();
+      }
+    };
+    window.addEventListener("focus", retryIfOffline);
+    window.addEventListener("online", retryIfOffline);
+    return () => {
+      window.removeEventListener("focus", retryIfOffline);
+      window.removeEventListener("online", retryIfOffline);
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
   }, [loadWorkspaceData]);
+
+  useEffect(() => {
+    if (ADMIN_PAGES.has(activePage) && apiConnected && !adminLoadedRef.current) {
+      void loadAdminWorkspaceData();
+    }
+  }, [activePage, apiConnected, loadAdminWorkspaceData]);
 
   const handleTestHealth = useCallback(async () => {
     try {
@@ -465,16 +508,13 @@ export function App() {
       }
       setActivePage(page);
       setGlobalSearch("");
-      if (
-        page === "cart" ||
-        page === "checkout" ||
-        page === "my_orders" ||
-        page === "admin"
-      ) {
+      if (page === "cart" || page === "checkout" || page === "my_orders") {
         void refreshShoppingState();
+      } else if (page === "admin") {
+        void loadAdminWorkspaceData();
       }
     },
-    [openVoiceOnCurrentPage, refreshShoppingState],
+    [loadAdminWorkspaceData, openVoiceOnCurrentPage, refreshShoppingState],
   );
 
   const handleSelectCategoryAndBrowse = useCallback(
@@ -868,12 +908,7 @@ export function App() {
         />
 
         <main className={isAdminView ? "saas-content" : "shop-content"} key={activePage}>
-          {slowWakeBanner && !apiConnected && (
-            <div className="glass-inset wake-notice" role="status">
-              Connecting to live AI_ShopNow server (initial startup may take up to 30 seconds)...
-            </div>
-          )}
-          {!slowWakeBanner && error && activePage !== "products" && (
+          {isAdminView && error && (
             <div className="banner-error" role="alert" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "16px", flexWrap: "wrap" }}>
               <span>{error}</span>
               <button
@@ -1032,7 +1067,10 @@ export function App() {
             <AdminDashboardPage
               data={adminDashboard}
               loading={loading}
-              onRefresh={() => void refreshShoppingState()}
+              onRefresh={() => {
+                void refreshShoppingState();
+                void loadAdminWorkspaceData();
+              }}
               onTrackOrder={handleTrackOrder}
               onNotify={notify}
             />

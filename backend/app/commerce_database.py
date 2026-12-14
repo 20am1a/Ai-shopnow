@@ -454,12 +454,55 @@ def _ensure_commerce_migrations(conn: Any) -> None:
     conn.commit()
 
 
+def _is_commerce_schema_ready(conn: Any) -> bool:
+    """Single-query fast-path check on Postgres to skip ~50 redundant DDL/index round-trips."""
+    if not is_postgres_conn(conn):
+        return False
+    try:
+        row = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM public.catalog_products) AS cat_cnt,
+                EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'cart_states' AND column_name = 'cart_version'
+                ) AS has_cart_states,
+                EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'pending_checkouts' AND column_name = 'cart_version'
+                ) AS has_pending_ver,
+                EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'demo_orders' AND column_name = 'cart_version'
+                ) AS has_order_ver,
+                EXISTS (
+                    SELECT 1 FROM public.customer_profiles
+                    WHERE session_id = 'default' AND full_name = 'Aarav Sharma'
+                ) AS has_legacy_profile
+            """
+        ).fetchone()
+        if row is None:
+            return False
+        return bool(
+            int(row["cat_cnt"]) >= 100
+            and row["has_cart_states"]
+            and row["has_pending_ver"]
+            and row["has_order_ver"]
+            and not row["has_legacy_profile"]
+        )
+    except Exception:
+        conn.rollback()
+        return False
+
+
 def init_commerce_db(db_path: Path | str | None = None) -> None:
     """Initialize the commerce SQLite/PostgreSQL schema, migrations, indexes, and 100-item catalog safely."""
     from app.catalog_seed import seed_catalog_data
 
     conn = get_commerce_connection(db_path)
     try:
+        if _is_commerce_schema_ready(conn):
+            return
         create_commerce_tables(conn)
         _ensure_commerce_migrations(conn)
         create_commerce_indexes(conn)

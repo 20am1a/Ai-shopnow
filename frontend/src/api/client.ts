@@ -129,6 +129,7 @@ async function requestJson<T>(
     body?: unknown;
     params?: Record<string, string | number | undefined>;
     fallbackError: string;
+    timeoutMs?: number;
   },
 ): Promise<T> {
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
@@ -140,6 +141,15 @@ async function requestJson<T>(
       }
     });
   }
+
+  const controller =
+    options.timeoutMs && typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
+  const timerId =
+    controller && options.timeoutMs
+      ? window.setTimeout(() => controller.abort(), options.timeoutMs)
+      : null;
 
   let response: Response;
   try {
@@ -154,9 +164,14 @@ async function requestJson<T>(
       ...(options.body !== undefined
         ? { body: JSON.stringify(options.body) }
         : {}),
+      ...(controller ? { signal: controller.signal } : {}),
     });
   } catch (err) {
     throw buildHelpfulNetworkError(normalizedPath, err);
+  } finally {
+    if (timerId !== null) {
+      window.clearTimeout(timerId);
+    }
   }
 
   if (!response.ok) {
@@ -172,16 +187,18 @@ async function requestJson<T>(
 function fetchJson<T>(
   path: string,
   params?: Record<string, string | number | undefined>,
+  timeoutMs?: number,
 ): Promise<T> {
   return requestJson<T>(path, {
     method: "GET",
     params,
     fallbackError: `Request failed for ${path}`,
+    timeoutMs,
   });
 }
 
-export function fetchHealth(): Promise<HealthResponse> {
-  return fetchJson<HealthResponse>("/health");
+export function fetchHealth(timeoutMs = 10000): Promise<HealthResponse> {
+  return fetchJson<HealthResponse>("/health", undefined, timeoutMs);
 }
 
 export function fetchRetailers(

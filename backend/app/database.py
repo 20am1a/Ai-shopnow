@@ -123,10 +123,30 @@ def create_tables(conn: Any) -> None:
     conn.commit()
 
 
+def _is_ops_initialized(conn: Any) -> bool:
+    """Fast-path check on Postgres so warm restarts skip ~10 redundant DDL/seed round-trips."""
+    if not is_postgres_conn(conn):
+        return False
+    try:
+        row = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM ops.distributors) AS d_cnt,
+                (SELECT COUNT(*) FROM ops.orders) AS o_cnt
+            """
+        ).fetchone()
+        return bool(row and int(row["d_cnt"]) > 0 and int(row["o_cnt"]) > 0)
+    except Exception:
+        conn.rollback()
+        return False
+
+
 def init_db(db_path: Path | str | None = None) -> None:
     """Create database tables and seed deterministic synthetic sample data."""
     conn = get_connection(db_path)
     try:
+        if _is_ops_initialized(conn):
+            return
         create_tables(conn)
         seed_sample_data(conn)
     finally:

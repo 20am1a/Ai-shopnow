@@ -158,3 +158,11 @@ export function shouldTriggerProductScroll(
 ): boolean {
   return displaySeq > 0 && displaySeq > lastScrolledSeq;
 }
+
+/**
+ * Compute bounded silent background auto-reconnect delay (ms) while backend wakes up.
+ */
+export function getReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  return Math.min(12000, Math.round(2000 * Math.pow(1.4, safeAttempt)));
+}

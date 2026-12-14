@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   deriveVoiceDisplayAction,
+  getReconnectDelayMs,
   isCheckoutValidForCart,
   reconcileCartState,
   shouldTriggerProductScroll,
@@ -188,4 +189,11 @@ test("Scenario D & E: cart_version prevents stale React state and invalidates ol
     created_at: "2026-12-14T00:01:00Z",
   });
   assert.equal(isCheckoutValidForCart(checkoutV2, cartV2Pending), true);
+});
+
+test("Background auto-reconnect backoff stays fast and bounded during cold wake-up", () => {
+  assert.equal(getReconnectDelayMs(0), 2000);
+  assert.equal(getReconnectDelayMs(1), 2800);
+  assert.equal(getReconnectDelayMs(2), 3920);
+  assert.ok(getReconnectDelayMs(10) <= 12000);
 });

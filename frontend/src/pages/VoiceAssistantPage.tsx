@@ -32,6 +32,7 @@ import {
 
 import {
   cancelShopCheckoutApi,
+  fetchHealth,
   getVoiceWebSocketUrl,
   placeShopDemoOrderApi,
 } from "../api/client";
@@ -62,6 +63,7 @@ import type {
 import { formatCurrency } from "../utils/format";
 import {
   deriveVoiceDisplayAction,
+  getReconnectDelayMs,
   isCheckoutValidForCart,
   reconcileCartState,
   shouldTriggerProductScroll,
@@ -392,6 +394,7 @@ export function VoiceAssistantPage({
 
       await cleanupResources(false);
       setStatus(isReconnect ? "reconnecting" : "connecting");
+      void fetchHealth(8000).catch(() => undefined);
 
       const player = new PcmAudioPlayer(
         (speaking) => {
@@ -469,6 +472,7 @@ export function VoiceAssistantPage({
         if (payload.type === "status") {
           if (payload.status === "connected") {
             reconnectAttemptsRef.current = 0;
+            setErrorMessage(null);
             setStatus("connected");
 
             if (pendingPromptRef.current) {
@@ -654,7 +658,7 @@ export function VoiceAssistantPage({
       };
 
       ws.onerror = () => {
-        if (!manualStopRef.current && !receivedFatalError) {
+        if (!manualStopRef.current && !receivedFatalError && reconnectAttemptsRef.current >= 5) {
           setErrorMessage(
             "Unable to reach the AI Voice server. Please try again shortly.",
           );
@@ -671,22 +675,23 @@ export function VoiceAssistantPage({
           return;
         }
 
-        if (reconnectAttemptsRef.current < 1) {
+        if (reconnectAttemptsRef.current < 5) {
+          const delayMs = getReconnectDelayMs(reconnectAttemptsRef.current);
           reconnectAttemptsRef.current += 1;
           setStatus("reconnecting");
-          setErrorMessage("Voice connection interrupted. Reconnecting...");
+          setErrorMessage(null);
           reconnectTimerRef.current = window.setTimeout(() => {
             void startVoiceSession({
               isReconnect: true,
               voice: voiceToUse,
               language: languageToUse,
             });
-          }, 1200);
+          }, delayMs);
         } else {
           void cleanupResources(false);
           setStatus("error");
           setErrorMessage(
-            "Voice connection closed. Click the microphone orb to reconnect.",
+            "Voice connection could not be reached. Click the microphone orb to try again.",
           );
         }
       };

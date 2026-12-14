@@ -165,3 +165,52 @@ def test_render_environment_allows_vercel_cors_and_strips_trailing_slashes(monke
         )
         assert blocked.status_code == 400
         assert "access-control-allow-origin" not in blocked.headers
+
+
+def test_postgres_startup_fast_path_skips_redundant_ddl_when_ready() -> None:
+    from app.commerce_database import _is_commerce_schema_ready
+    from app.database import _is_ops_initialized
+
+    class _FakeCursor:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class _ReadyPgConn:
+        is_postgres = True
+
+        def execute(self, sql: str):
+            if "ops.distributors" in sql:
+                return _FakeCursor({"d_cnt": 5, "o_cnt": 8})
+            return _FakeCursor(
+                {
+                    "cat_cnt": 100,
+                    "has_cart_states": True,
+                    "has_pending_ver": True,
+                    "has_order_ver": True,
+                    "has_legacy_profile": False,
+                }
+            )
+
+        def rollback(self):
+            return None
+
+    class _MissingPgConn:
+        is_postgres = True
+        rolled_back = 0
+
+        def execute(self, _sql: str):
+            raise RuntimeError("relation does not exist")
+
+        def rollback(self):
+            self.rolled_back += 1
+
+    assert _is_ops_initialized(_ReadyPgConn()) is True
+    assert _is_commerce_schema_ready(_ReadyPgConn()) is True
+
+    missing = _MissingPgConn()
+    assert _is_ops_initialized(missing) is False
+    assert _is_commerce_schema_ready(missing) is False
+    assert missing.rolled_back == 2
