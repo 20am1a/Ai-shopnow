@@ -431,6 +431,20 @@ def _ensure_commerce_migrations(conn: Any) -> None:
             conn.execute(
                 f"ALTER TABLE {table} ADD COLUMN customer_phone TEXT NOT NULL DEFAULT ''"
             )
+        if "cart_version" not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN cart_version INTEGER NOT NULL DEFAULT 0"
+            )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cart_states (
+            session_id TEXT PRIMARY KEY,
+            cart_version INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
 
     order_item_cols = get_table_columns(conn, "demo_order_items")
     if "selected_color" not in order_item_cols:

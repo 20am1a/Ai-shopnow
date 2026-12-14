@@ -49,7 +49,7 @@ import {
   PcmAudioPlayer,
   startMicrophoneCapture,
 } from "../audio/voiceAudio";
-import type { ShopCartSummary, ShopProduct } from "../types/commerce";
+import type { ShopCartSummary, ShopProduct, ShopValidateCheckoutResponse } from "../types/commerce";
 import type { ConfirmDialogState, PageId } from "../types/navigation";
 import type { OverviewKPIs } from "../types/operations";
 import type {
@@ -60,6 +60,13 @@ import type {
   VoiceUiEvent,
 } from "../types/voice";
 import { formatCurrency } from "../utils/format";
+import {
+  deriveVoiceDisplayAction,
+  isCheckoutValidForCart,
+  reconcileCartState,
+  shouldTriggerProductScroll,
+  type VoiceDisplayState,
+} from "../utils/voiceStateSync";
 
 const LEFT_BARS = [0.28, 0.45, 0.7, 0.92, 0.62, 0.85, 0.54, 0.78, 0.4, 0.64, 0.34];
 const RIGHT_BARS = [0.34, 0.64, 0.4, 0.78, 0.54, 0.85, 0.62, 0.92, 0.7, 0.45, 0.28];
@@ -229,7 +236,20 @@ export function VoiceAssistantPage({
   const [feedbackVote, setFeedbackVote] = useState<"up" | "down" | null>(null);
   const [transcript, setTranscript] = useState<InternalTranscriptItem[]>([]);
   const [toolActivities, setToolActivities] = useState<VoiceToolActivityItem[]>([]);
-  const [latestUiEvent, setLatestUiEvent] = useState<VoiceUiEvent | null>(null);
+  const [productDisplay, setProductDisplay] = useState<VoiceDisplayState | null>(null);
+  const [comparisonHighlights, setComparisonHighlights] = useState<
+    Extract<VoiceUiEvent, { kind: "product_comparison" }>["highlights"] | null
+  >(null);
+  const [viewerColor, setViewerColor] = useState<string | null>(null);
+  const [spotlightSize, setSpotlightSize] = useState<string>("");
+  const [spotlightColor, setSpotlightColor] = useState<string>("");
+  const [checkoutBanner, setCheckoutBanner] = useState<
+    | { kind: "checkout_pending"; checkout: ShopValidateCheckoutResponse }
+    | { kind: "checkout_cancelled"; cart: ShopCartSummary }
+    | { kind: "order_created"; order: Extract<VoiceUiEvent, { kind: "order_created" }>["order"] }
+    | null
+  >(null);
+  const [liveCartOverride, setLiveCartOverride] = useState<ShopCartSummary | null>(null);
   const [inline3dRotate, setInline3dRotate] = useState<boolean>(true);
   const [inlinePreset, setInlinePreset] = useState<{ preset: ViewerPresetAngle; nonce: number } | null>(null);
   const [inlineZoom, setInlineZoom] = useState<{ direction: "in" | "out"; nonce: number } | null>(null);
@@ -248,17 +268,53 @@ export function VoiceAssistantPage({
   const manualStopRef = useRef<boolean>(false);
   const reconnectAttemptsRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
+  const visualStageRef = useRef<HTMLElement | null>(null);
+  const displaySeqRef = useRef<number>(0);
+  const lastScrolledSeqRef = useRef<number>(0);
   const micLevelRef = useRef<number>(0);
   const speakerLevelRef = useRef<number>(0);
   const pendingPromptRef = useRef<string | null>(null);
   const lastAutoStartNonceRef = useRef<number>(0);
 
+  const effectiveCart = reconcileCartState(liveCartOverride, cart) ?? cart;
+
   useEffect(() => {
-    if (autoScroll) {
-      transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!autoScroll || !transcriptBoxRef.current) {
+      return;
     }
+    const container = transcriptBoxRef.current;
+    container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
   }, [transcript, autoScroll]);
+
+  useEffect(() => {
+    const seq = productDisplay?.seq ?? 0;
+    if (!shouldTriggerProductScroll(seq, lastScrolledSeqRef.current)) {
+      return;
+    }
+    lastScrolledSeqRef.current = seq;
+    const raf = window.requestAnimationFrame(() => {
+      visualStageRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [productDisplay?.seq]);
+
+  useEffect(() => {
+    const focus = productDisplay?.focusProduct;
+    if (focus) {
+      setSpotlightSize(focus.sizes[0] ?? "Standard");
+      setSpotlightColor(viewerColor || focus.colors?.[0] || "");
+    }
+  }, [productDisplay?.focusProduct?.id, viewerColor]);
+
+  useEffect(() => {
+    if (
+      checkoutBanner?.kind === "checkout_pending" &&
+      !isCheckoutValidForCart(checkoutBanner.checkout, effectiveCart)
+    ) {
+      setCheckoutBanner(null);
+    }
+  }, [checkoutBanner, effectiveCart]);
 
   const cleanupResources = useCallback(async (sendStopSignal: boolean) => {
     if (reconnectTimerRef.current !== null) {
@@ -500,36 +556,75 @@ export function VoiceAssistantPage({
         }
 
         if (payload.type === "ui_event") {
-          setLatestUiEvent(payload.event);
-          onUiControlEvent?.(payload.event);
-          if (payload.event.kind === "preferences_updated") {
-            setSessionPrefs(payload.event.preferences);
-          } else if (payload.event.kind === "viewer_control") {
-            const act = payload.event.action;
-            if (payload.event.product?.model_3d_url && act !== "photos") {
-              setInlineViewTab("3d");
-            } else if (act === "photos" || !payload.event.product?.model_3d_url) {
-              setInlineViewTab("photos");
-            }
-            if (act === "rotate") setInline3dRotate(true);
-            if (act === "stop_rotate") setInline3dRotate(false);
-            if (act === "angle_front") setInlinePreset({ preset: "front", nonce: Date.now() });
-            if (act === "angle_side") setInlinePreset({ preset: "side", nonce: Date.now() });
-            if (act === "angle_back") setInlinePreset({ preset: "back", nonce: Date.now() });
-            if (act === "angle_top") setInlinePreset({ preset: "top", nonce: Date.now() });
-            if (act === "reset_view") setInlinePreset({ preset: "reset", nonce: Date.now() });
-            if (act === "zoom_in") setInlineZoom({ direction: "in", nonce: Date.now() });
-            if (act === "zoom_out") setInlineZoom({ direction: "out", nonce: Date.now() });
-          } else if (payload.event.kind === "product_detail") {
-            setInlineViewTab(payload.event.product.model_3d_url ? "3d" : "photos");
+          const evt = payload.event;
+          onUiControlEvent?.(evt);
+
+          if (evt.kind === "language_changed") {
+            onChangeLanguage(evt.language);
+            return;
           }
-          if (
-            payload.event.kind === "cart_updated" ||
-            payload.event.kind === "checkout_pending" ||
-            payload.event.kind === "checkout_cancelled" ||
-            payload.event.kind === "order_created"
-          ) {
+
+          if (evt.kind === "preferences_updated") {
+            setSessionPrefs(evt.preferences);
+          } else if (evt.kind === "cart_updated") {
+            setLiveCartOverride((prev) => reconcileCartState(prev, evt.cart));
+            setCheckoutBanner((prev) => (prev?.kind === "checkout_pending" ? null : prev));
             onSyncShoppingState?.();
+          } else if (evt.kind === "checkout_pending") {
+            if (evt.checkout.cart) {
+              setLiveCartOverride((prev) => reconcileCartState(prev, evt.checkout.cart ?? null));
+            }
+            setCheckoutBanner({ kind: "checkout_pending", checkout: evt.checkout });
+            onSyncShoppingState?.();
+          } else if (evt.kind === "checkout_cancelled") {
+            setLiveCartOverride((prev) => reconcileCartState(prev, evt.cart));
+            setCheckoutBanner({ kind: "checkout_cancelled", cart: evt.cart });
+            onSyncShoppingState?.();
+          } else if (evt.kind === "order_created") {
+            if (evt.cart) {
+              setLiveCartOverride((prev) => reconcileCartState(prev, evt.cart ?? null));
+            }
+            setCheckoutBanner({ kind: "order_created", order: evt.order });
+            onSyncShoppingState?.();
+          } else {
+            const nextDisplay = deriveVoiceDisplayAction(evt, displaySeqRef.current);
+            if (nextDisplay) {
+              displaySeqRef.current = nextDisplay.seq;
+              setProductDisplay(nextDisplay);
+              if (evt.kind === "product_comparison") {
+                setComparisonHighlights(evt.highlights ?? null);
+              } else {
+                setComparisonHighlights(null);
+              }
+              if (evt.kind === "viewer_control") {
+                const act = evt.action;
+                setViewerColor(evt.selected_color ?? null);
+                if (evt.product?.model_3d_url && act !== "photos") {
+                  setInlineViewTab("3d");
+                } else if (act === "photos" || !evt.product?.model_3d_url) {
+                  setInlineViewTab("photos");
+                }
+                if (act === "rotate") setInline3dRotate(true);
+                if (act === "stop_rotate") setInline3dRotate(false);
+                if (act === "angle_front") setInlinePreset({ preset: "front", nonce: Date.now() });
+                if (act === "angle_side") setInlinePreset({ preset: "side", nonce: Date.now() });
+                if (act === "angle_back") setInlinePreset({ preset: "back", nonce: Date.now() });
+                if (act === "angle_top") setInlinePreset({ preset: "top", nonce: Date.now() });
+                if (act === "reset_view") setInlinePreset({ preset: "reset", nonce: Date.now() });
+                if (act === "zoom_in") setInlineZoom({ direction: "in", nonce: Date.now() });
+                if (act === "zoom_out") setInlineZoom({ direction: "out", nonce: Date.now() });
+              } else if (evt.kind === "product_detail") {
+                setViewerColor(null);
+                setInlineViewTab(evt.product.model_3d_url ? "3d" : "photos");
+              } else {
+                setViewerColor(null);
+                if (nextDisplay.focusProduct) {
+                  setInlineViewTab(nextDisplay.focusProduct.model_3d_url ? "3d" : "photos");
+                }
+              }
+            } else if (evt.kind === "viewer_control" && evt.action === "open_cart" && evt.cart) {
+              setLiveCartOverride((prev) => reconcileCartState(prev, evt.cart ?? null));
+            }
           }
           return;
         }
@@ -596,7 +691,7 @@ export function VoiceAssistantPage({
         }
       };
     },
-    [cleanupResources, onNotify, selectedLanguage, selectedVoice],
+    [cleanupResources, onChangeLanguage, onNotify, onSyncShoppingState, onUiControlEvent, selectedLanguage, selectedVoice],
   );
 
   async function handleStopConversation() {
@@ -685,8 +780,9 @@ export function VoiceAssistantPage({
         void startVoiceSession();
       }
     }
-  });
-    function handleClearTranscript() {
+  }, [initialVoicePrompt, autoStartNonce, isSessionActive, onClearInitialPrompt, startVoiceSession]);
+
+  function handleClearTranscript() {
     onRequestConfirm({
       title: "Clear voice transcript?",
       message:
@@ -1082,182 +1178,279 @@ export function VoiceAssistantPage({
           </div>
         )}
 
-      {/* Live Voice Shopping Interactive Visual Stage (Recommendations / 3D / Comparison / Checkout / Order) */}
-      {latestUiEvent && (
-        <section className="glass-card section-card voice-visual-stage">
-          {(latestUiEvent.kind === "product_detail" ||
-            (latestUiEvent.kind === "viewer_control" && latestUiEvent.product)) &&
-            latestUiEvent.product && (
-              <div className="voice-product-spotlight">
-                <div className="voice-product-spotlight__viewer">
-                  {latestUiEvent.product.model_3d_url && (
-                    <div className="viewer-mode-tabs">
-                      <button
-                        type="button"
-                        className={`viewer-mode-tab${inlineViewTab === "3d" ? " viewer-mode-tab--active" : ""}`}
-                        onClick={() => setInlineViewTab("3d")}
-                      >
-                        <Box size={14} /> 3D View (.glb)
-                      </button>
-                      <button
-                        type="button"
-                        className={`viewer-mode-tab${inlineViewTab === "photos" ? " viewer-mode-tab--active" : ""}`}
-                        onClick={() => setInlineViewTab("photos")}
-                      >
-                        <ImageIcon size={14} /> Photos
-                      </button>
-                    </div>
-                  )}
+      {/* Live Voice Shopping Interactive Visual Stage (Product Display / Synced Cart / Checkout / Order) */}
+      {(productDisplay ||
+        checkoutBanner ||
+        (effectiveCart && effectiveCart.item_count > 0)) && (
+        <section
+          ref={visualStageRef}
+          className="glass-card section-card voice-visual-stage"
+          aria-label="Live Voice Results and Cart Stage"
+        >
+          {productDisplay?.mode === "detail" && productDisplay.focusProduct && (
+            <div className="voice-product-spotlight voice-spotlight--highlighted">
+              <div className="voice-product-spotlight__viewer">
+                {productDisplay.focusProduct.model_3d_url && (
+                  <div className="viewer-mode-tabs">
+                    <button
+                      type="button"
+                      className={`viewer-mode-tab${inlineViewTab === "3d" ? " viewer-mode-tab--active" : ""}`}
+                      onClick={() => setInlineViewTab("3d")}
+                    >
+                      <Box size={14} /> 3D View (.glb)
+                    </button>
+                    <button
+                      type="button"
+                      className={`viewer-mode-tab${inlineViewTab === "photos" ? " viewer-mode-tab--active" : ""}`}
+                      onClick={() => setInlineViewTab("photos")}
+                    >
+                      <ImageIcon size={14} /> Photos
+                    </button>
+                  </div>
+                )}
 
-                  {latestUiEvent.product.model_3d_url && inlineViewTab === "3d" ? (
-                    <Suspense
-                      fallback={
-                        <div className="viewer3d-stage">
-                          <div className="viewer3d-overlay">
-                            <div className="viewer3d-spinner" />
-                            <span>Preparing 3D Viewer...</span>
-                          </div>
+                {productDisplay.focusProduct.model_3d_url && inlineViewTab === "3d" ? (
+                  <Suspense
+                    fallback={
+                      <div className="viewer3d-stage">
+                        <div className="viewer3d-overlay">
+                          <div className="viewer3d-spinner" />
+                          <span>Preparing 3D Viewer...</span>
                         </div>
-                      }
-                    >
-                      <ProductViewer3D
-                        modelUrl={latestUiEvent.product.model_3d_url}
-                        productTitle={latestUiEvent.product.title}
-                        autoRotate={inline3dRotate}
-                        onToggleAutoRotate={setInline3dRotate}
-                        presetSignal={inlinePreset}
-                        zoomSignal={inlineZoom}
-                      />
-                    </Suspense>
-                  ) : (
-                    <StudioImageGallery
-                      images={
-                        latestUiEvent.product.images && latestUiEvent.product.images.length > 0
-                          ? latestUiEvent.product.images
-                          : [latestUiEvent.product.image_url]
-                      }
-                      productTitle={latestUiEvent.product.title}
-                      has3dUnavailableNotice={!latestUiEvent.product.model_3d_url}
+                      </div>
+                    }
+                  >
+                    <ProductViewer3D
+                      modelUrl={productDisplay.focusProduct.model_3d_url}
+                      productTitle={productDisplay.focusProduct.title}
+                      autoRotate={inline3dRotate}
+                      onToggleAutoRotate={setInline3dRotate}
+                      presetSignal={inlinePreset}
+                      zoomSignal={inlineZoom}
                     />
-                  )}
-                </div>
+                  </Suspense>
+                ) : (
+                  <StudioImageGallery
+                    images={
+                      productDisplay.focusProduct.images && productDisplay.focusProduct.images.length > 0
+                        ? productDisplay.focusProduct.images
+                        : [productDisplay.focusProduct.image_url]
+                    }
+                    productTitle={productDisplay.focusProduct.title}
+                    has3dUnavailableNotice={!productDisplay.focusProduct.model_3d_url}
+                  />
+                )}
+              </div>
 
-                <div className="voice-product-spotlight__info">
-                  <span className="pill-badge pill-badge--cyan">{latestUiEvent.product.brand}</span>
-                  <h3>{latestUiEvent.product.title}</h3>
-                  <div className="price-stack-row">
-                    <strong className="quickview-price">
-                      {formatCurrency(latestUiEvent.product.price)}
-                    </strong>
-                    <span className="mrp-strike">{formatCurrency(latestUiEvent.product.mrp)}</span>
-                    <span className="save-green">{latestUiEvent.product.discount_percent}% off</span>
+              <div className="voice-product-spotlight__info">
+                <div className="detail-tag-row">
+                  <span className="pill-badge pill-badge--cyan">
+                    {productDisplay.focusProduct.brand}
+                  </span>
+                  <span className="pill-badge pill-badge--purple">Requested Product</span>
+                  <span className="flipkart-rating-pill">
+                    {productDisplay.focusProduct.rating.toFixed(1)}{" "}
+                    <Star size={11} fill="currentColor" />
+                  </span>
+                </div>
+                <h3>{productDisplay.focusProduct.title}</h3>
+                <div className="price-stack-row">
+                  <strong className="quickview-price">
+                    {formatCurrency(productDisplay.focusProduct.price)}
+                  </strong>
+                  <span className="mrp-strike">
+                    {formatCurrency(productDisplay.focusProduct.mrp)}
+                  </span>
+                  <span className="save-green">
+                    {productDisplay.focusProduct.discount_percent}% off
+                  </span>
+                </div>
+                <p className="mini-sub">{productDisplay.focusProduct.description}</p>
+                <div className="glass-inset detail-specs-box">
+                  <div>
+                    <strong>Highlights:</strong>{" "}
+                    <span>{productDisplay.focusProduct.fabric_or_spec}</span>
                   </div>
-                  <p className="mini-sub">{latestUiEvent.product.description}</p>
-                  {latestUiEvent.kind === "viewer_control" && latestUiEvent.selected_color && (
-                    <div className="mini-sub">
-                      Previewing Colour: <strong>{latestUiEvent.selected_color}</strong>
+                  {productDisplay.focusProduct.warranty && (
+                    <div>
+                      <strong>Warranty:</strong>{" "}
+                      <span>{productDisplay.focusProduct.warranty}</span>
                     </div>
                   )}
-                  <div className="btn-row">
-                    <button
-                      type="button"
-                      className="btn-secondary btn-sm"
-                      onClick={() =>
-                        onAddProductToCart?.(
-                          latestUiEvent.product!,
-                          latestUiEvent.product!.sizes[0],
-                          (latestUiEvent.kind === "viewer_control" && latestUiEvent.selected_color) ||
-                            latestUiEvent.product!.colors?.[0],
-                        )
-                      }
-                    >
-                      <ShoppingCart size={14} /> Add to Cart
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={() => onOpenProduct?.(latestUiEvent.product!.id)}
-                    >
-                      Open Product Page
-                    </button>
+                  {productDisplay.focusProduct.fit && (
+                    <div>
+                      <strong>Fit:</strong> <span>{productDisplay.focusProduct.fit}</span>
+                    </div>
+                  )}
+                  {productDisplay.focusProduct.material && (
+                    <div>
+                      <strong>Material:</strong>{" "}
+                      <span>{productDisplay.focusProduct.material}</span>
+                    </div>
+                  )}
+                  <div className="delivery-micro-row">
+                    <Truck size={14} className="text-cyan" />
+                    <span>
+                      {productDisplay.focusProduct.delivery_note} ·{" "}
+                      {productDisplay.focusProduct.simulated_stock_qty} simulated units available
+                    </span>
                   </div>
+                </div>
+                {productDisplay.focusProduct.sizes.length > 0 && (
+                  <div className="size-chip-row">
+                    {productDisplay.focusProduct.sizes.map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        className={`size-chip${spotlightSize === sz ? " size-chip--active" : ""}`}
+                        onClick={() => setSpotlightSize(sz)}
+                      >
+                        {sz}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {productDisplay.focusProduct.colors && productDisplay.focusProduct.colors.length > 0 && (
+                  <div className="size-chip-row">
+                    {productDisplay.focusProduct.colors.map((clr) => (
+                      <button
+                        key={clr}
+                        type="button"
+                        className={`size-chip${spotlightColor === clr ? " size-chip--active" : ""}`}
+                        onClick={() => setSpotlightColor(clr)}
+                      >
+                        {clr}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={!productDisplay.focusProduct.in_stock}
+                    onClick={() =>
+                      onAddProductToCart?.(
+                        productDisplay.focusProduct!,
+                        spotlightSize || productDisplay.focusProduct!.sizes[0],
+                        spotlightColor || productDisplay.focusProduct!.colors?.[0],
+                      )
+                    }
+                  >
+                    <ShoppingCart size={14} /> Add to Cart
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    disabled={!productDisplay.focusProduct.in_stock}
+                    onClick={() =>
+                      onBuyNowProduct?.(
+                        productDisplay.focusProduct!,
+                        spotlightSize || productDisplay.focusProduct!.sizes[0],
+                        spotlightColor || productDisplay.focusProduct!.colors?.[0],
+                      )
+                    }
+                  >
+                    Buy Now
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() => onOpenProduct?.(productDisplay.focusProduct!.id)}
+                  >
+                    Open Product Page
+                  </button>
                 </div>
               </div>
-            )}
+            </div>
+          )}
 
-          {latestUiEvent.kind === "products_list" && (
+          {productDisplay?.mode === "list" && (
             <>
               <div className="card-header">
                 <div className="title-with-icon">
                   <ShoppingBag size={18} className="text-cyan" />
                   <h3>
-                    {latestUiEvent.title} ({latestUiEvent.items.length})
+                    {productDisplay.title} ({productDisplay.items.length})
                   </h3>
                 </div>
-                <span className="mini-sub">Say &ldquo;Compare the first two&rdquo; or &ldquo;Add the second product&rdquo;</span>
+                <span className="mini-sub">
+                  Say &ldquo;Show me the first product&rdquo;, &ldquo;Compare the first two&rdquo;, or &ldquo;Add the second product&rdquo;
+                </span>
               </div>
               <div className="voice-rec-grid">
-                {latestUiEvent.items.slice(0, 6).map((item, idx) => (
-                  <article key={item.id} className="glass-inset voice-rec-card">
-                    <span className="voice-rec-index">#{idx + 1}</span>
-                    <img
-                      src={item.image_url}
-                      alt={item.title}
-                      className="voice-rec-card__img"
-                    />
-                    <div className="voice-rec-card__info">
-                      <strong>{item.title}</strong>
-                      <div className="mini-sub">
-                        {item.brand} · {item.rating.toFixed(1)}★ · {item.simulated_stock_qty} in stock
+                {productDisplay.items.slice(0, 6).map((item, idx) => {
+                  const isHighlighted = item.id === productDisplay.highlightedProductId;
+                  return (
+                    <article
+                      key={item.id}
+                      className={`glass-inset voice-rec-card${
+                        isHighlighted ? " voice-rec-card--highlighted" : ""
+                      }`}
+                    >
+                      <span className="voice-rec-index">
+                        {isHighlighted ? `#${idx + 1} · Match` : `#${idx + 1}`}
+                      </span>
+                      <img
+                        src={item.image_url}
+                        alt={item.title}
+                        className="voice-rec-card__img"
+                      />
+                      <div className="voice-rec-card__info">
+                        <strong>{item.title}</strong>
+                        <div className="mini-sub">
+                          {item.brand} · {item.rating.toFixed(1)}★ · {item.simulated_stock_qty} in stock
+                        </div>
+                        <div className="mini-sub">{item.fabric_or_spec}</div>
+                        <div className="price-stack-row">
+                          <strong className="storefront-price">{formatCurrency(item.price)}</strong>
+                          <span className="save-green">{item.discount_percent}% off</span>
+                        </div>
+                        <div className="btn-row">
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            onClick={() =>
+                              onAddProductToCart?.(item, item.sizes[0], item.colors?.[0])
+                            }
+                          >
+                            <ShoppingCart size={13} /> Add
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm"
+                            onClick={() =>
+                              onBuyNowProduct?.(item, item.sizes[0], item.colors?.[0])
+                            }
+                          >
+                            Buy Now
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            onClick={() => onOpenProduct?.(item.id)}
+                          >
+                            Details
+                          </button>
+                        </div>
                       </div>
-                      <div className="price-stack-row">
-                        <strong className="storefront-price">{formatCurrency(item.price)}</strong>
-                        <span className="save-green">{item.discount_percent}% off</span>
-                      </div>
-                      <div className="btn-row">
-                        <button
-                          type="button"
-                          className="btn-secondary btn-sm"
-                          onClick={() =>
-                            onAddProductToCart?.(item, item.sizes[0], item.colors?.[0])
-                          }
-                        >
-                          <ShoppingCart size={13} /> Add
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-primary btn-sm"
-                          onClick={() =>
-                            onBuyNowProduct?.(item, item.sizes[0], item.colors?.[0])
-                          }
-                        >
-                          Buy Now
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-secondary btn-sm"
-                          onClick={() => onOpenProduct?.(item.id)}
-                        >
-                          Details
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                ))}
+                    </article>
+                  );
+                })}
               </div>
             </>
           )}
 
-          {latestUiEvent.kind === "product_comparison" && (
+          {productDisplay?.mode === "comparison" && (
             <>
               <div className="card-header">
                 <div className="title-with-icon">
                   <GitCompareArrows size={18} className="text-cyan" />
                   <h3>Voice Product Comparison</h3>
                 </div>
-                {latestUiEvent.highlights && (
+                {comparisonHighlights && (
                   <span className="pill-badge pill-badge--cyan">
-                    Best Value: {latestUiEvent.highlights.best_value_title}
+                    Best Value: {comparisonHighlights.best_value_title}
                   </span>
                 )}
               </div>
@@ -1274,7 +1467,7 @@ export function VoiceAssistantPage({
                     </tr>
                   </thead>
                   <tbody>
-                    {latestUiEvent.products.map((p) => (
+                    {productDisplay.items.map((p) => (
                       <tr key={p.id}>
                         <td><strong>{p.title}</strong></td>
                         <td>{formatCurrency(p.price)}</td>
@@ -1285,7 +1478,7 @@ export function VoiceAssistantPage({
                           <button
                             type="button"
                             className="btn-primary btn-sm"
-                            onClick={() => onAddProductToCart?.(p, p.sizes[0])}
+                            onClick={() => onAddProductToCart?.(p, p.sizes[0], p.colors?.[0])}
                           >
                             Add
                           </button>
@@ -1298,74 +1491,122 @@ export function VoiceAssistantPage({
             </>
           )}
 
-          {latestUiEvent.kind === "checkout_pending" && (
-            <div className="glass-inset checkout-confirm-card">
-              <div className="title-row">
-                <ShieldCheck size={18} className="text-green" />
-                <h4>
-                  Demo Order Summary Ready — Explicit Confirmation Required (
-                  {latestUiEvent.checkout.checkout_id})
-                </h4>
+          {effectiveCart && effectiveCart.item_count > 0 && (
+            <div className="glass-inset voice-sync-cart-strip">
+              <div className="title-row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                <div className="title-with-icon">
+                  <ShoppingCart size={16} className="text-cyan" />
+                  <strong>
+                    Synced Cart · {effectiveCart.item_count} item(s) · Total{" "}
+                    {formatCurrency(effectiveCart.total_amount)}
+                  </strong>
+                  {typeof effectiveCart.cart_version === "number" && (
+                    <span className="pill-badge pill-badge--cyan">
+                      v{effectiveCart.cart_version}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`badge ${
+                    effectiveCart.requires_fresh_confirmation ? "badge--warn" : "badge--ok"
+                  }`}
+                >
+                  {effectiveCart.requires_fresh_confirmation
+                    ? "Fresh confirmation required before order"
+                    : "Confirmation ready"}
+                </span>
               </div>
-              <p className="mini-sub">{latestUiEvent.checkout.message}</p>
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn-primary btn-sm"
-                  onClick={() => {
-                    void placeShopDemoOrderApi({
-                      checkout_id: latestUiEvent.checkout.checkout_id,
-                      confirmed: true,
-                      language_used: selectedLanguage,
-                    })
-                      .then((res) => {
-                        setLatestUiEvent({ kind: "order_created", order: res.order });
-                        onSyncShoppingState?.();
-                        onNotify(res.message, "success");
-                      })
-                      .catch((err) =>
-                        onNotify(
-                          err instanceof Error ? err.message : "Confirmation failed",
-                          "error",
-                        ),
-                      );
-                  }}
-                >
-                  Yes, Confirm Demo Order ({formatCurrency(latestUiEvent.checkout.total_amount)})
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  onClick={() => {
-                    void cancelShopCheckoutApi({
-                      checkout_id: latestUiEvent.checkout.checkout_id,
-                    }).then((res) => {
-                      setLatestUiEvent({ kind: "checkout_cancelled", cart: res.cart });
-                      onSyncShoppingState?.();
-                      onNotify("Checkout cancelled safely", "info");
-                    });
-                  }}
-                >
-                  No, Cancel
-                </button>
+              <div className="voice-sync-cart-lines">
+                {effectiveCart.items.map((line) => (
+                  <div
+                    key={`${line.product_id}-${line.selected_variant}-${line.selected_color ?? ""}`}
+                    className="voice-sync-cart-line"
+                  >
+                    <span>
+                      <strong>{line.quantity} ×</strong> {line.title} ({line.selected_variant}
+                      {line.selected_color ? `, ${line.selected_color}` : ""})
+                    </span>
+                    <strong>{formatCurrency(line.line_total)}</strong>
+                  </div>
+                ))}
               </div>
             </div>
           )}
 
-          {latestUiEvent.kind === "order_created" && (
+          {checkoutBanner?.kind === "checkout_pending" &&
+            isCheckoutValidForCart(checkoutBanner.checkout, effectiveCart) && (
+              <div className="glass-inset checkout-confirm-card">
+                <div className="title-row">
+                  <ShieldCheck size={18} className="text-green" />
+                  <h4>
+                    Demo Order Summary Ready (Cart v{checkoutBanner.checkout.cart_version ?? effectiveCart?.cart_version ?? 0}) — Explicit Confirmation Required (
+                    {checkoutBanner.checkout.checkout_id})
+                  </h4>
+                </div>
+                <p className="mini-sub">{checkoutBanner.checkout.message}</p>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    onClick={() => {
+                      void placeShopDemoOrderApi({
+                        checkout_id: checkoutBanner.checkout.checkout_id,
+                        confirmed: true,
+                        expected_cart_version: checkoutBanner.checkout.cart_version,
+                        language_used: selectedLanguage,
+                      })
+                        .then((res) => {
+                          if (res.cart) {
+                            setLiveCartOverride((prev) => reconcileCartState(prev, res.cart ?? null));
+                          }
+                          setCheckoutBanner({ kind: "order_created", order: res.order });
+                          onSyncShoppingState?.();
+                          onNotify(res.message, "success");
+                        })
+                        .catch((err) =>
+                          onNotify(
+                            err instanceof Error ? err.message : "Confirmation failed",
+                            "error",
+                          ),
+                        );
+                    }}
+                  >
+                    Yes, Confirm Demo Order ({formatCurrency(checkoutBanner.checkout.total_amount)})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() => {
+                      void cancelShopCheckoutApi({
+                        checkout_id: checkoutBanner.checkout.checkout_id,
+                      }).then((res) => {
+                        setLiveCartOverride((prev) => reconcileCartState(prev, res.cart));
+                        setCheckoutBanner({ kind: "checkout_cancelled", cart: res.cart });
+                        onSyncShoppingState?.();
+                        onNotify("Checkout cancelled safely", "info");
+                      });
+                    }}
+                  >
+                    No, Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {checkoutBanner?.kind === "order_created" && (
             <div className="glass-inset checkout-receipt-banner">
               <CheckCircle2 size={22} className="text-green" />
               <div style={{ flex: 1 }}>
-                <strong>Confirmed Demo Order: {latestUiEvent.order.order_code}</strong>
+                <strong>Confirmed Demo Order: {checkoutBanner.order.order_code}</strong>
                 <div className="mini-sub">
-                  Total {formatCurrency(latestUiEvent.order.total_amount)} · Delivery{" "}
-                  {latestUiEvent.order.estimated_delivery}
+                  Total {formatCurrency(checkoutBanner.order.total_amount)} · Delivery{" "}
+                  {checkoutBanner.order.estimated_delivery}
                 </div>
               </div>
               <button
                 type="button"
                 className="btn-primary btn-sm"
-                onClick={() => onTrackOrder?.(latestUiEvent.order.order_code)}
+                onClick={() => onTrackOrder?.(checkoutBanner.order.order_code)}
               >
                 <Truck size={14} /> Track Order
               </button>
@@ -1400,7 +1641,7 @@ export function VoiceAssistantPage({
           </div>
           <div className="kpi-tile__label">Shopping Cart Items</div>
           <div className="kpi-tile__value">
-            {cart?.item_count ?? 0} · {formatCurrency(cart?.total_amount ?? 0)}
+            {effectiveCart?.item_count ?? 0} · {formatCurrency(effectiveCart?.total_amount ?? 0)}
           </div>
         </button>
 
@@ -1487,6 +1728,7 @@ export function VoiceAssistantPage({
           </div>
 
           <div
+            ref={transcriptBoxRef}
             className={`live-transcript-box${
               expandedTranscript ? " live-transcript-box--expanded" : ""
             }`}
@@ -1517,7 +1759,6 @@ export function VoiceAssistantPage({
                 </div>
               ))
             )}
-            <div ref={transcriptEndRef} />
           </div>
         </section>
       </div>

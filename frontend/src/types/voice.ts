@@ -48,6 +48,8 @@ export type VoiceUiEvent =
       kind: "products_list";
       title: string;
       items: ShopProduct[];
+      highlighted_product_id?: string | null;
+      display_mode?: "list" | "detail";
     }
   | {
       kind: "product_detail";
@@ -74,6 +76,12 @@ export type VoiceUiEvent =
   | {
       kind: "order_created";
       order: ShopDemoOrder;
+      cart?: ShopCartSummary | null;
+    }
+  | {
+      kind: "language_changed";
+      language: string;
+      source?: string;
     }
   | {
       kind: "order_status";

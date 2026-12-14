@@ -459,7 +459,7 @@ def test_multilingual_voice_ws_shopping_flow_all_five_languages(
         decl.name for tool in cfg.tools for decl in (tool.function_declarations or [])
     }
     assert declared == set(ALLOWED_SHOPPING_TOOL_NAMES)
-    assert len(declared) == 17
+    assert len(declared) == 18
     if language != "English":
         assert f"natural {language}" in cfg.system_instruction
 
@@ -925,3 +925,287 @@ def test_default_customer_profile_is_vijay_and_upgrades_legacy_default(tmp_path:
             conn.close()
     finally:
         app.dependency_overrides.clear()
+
+
+def test_linkedin_cart_qty_modification_sync_and_fresh_confirmation(tmp_path: Path) -> None:
+    """LinkedIn feedback: 'Add two laptops' -> 'Make that one' syncs cart version & blocks stale/duplicate confirm."""
+    settings = _init_isolated_dbs(tmp_path)
+    ctx = ShoppingVoiceSessionContext(session_id="linkedin-sync", language="English")
+
+    # Scenario A/B: Show laptops -> list with highlighted product; Show this product -> detail
+    shown = execute_shopping_voice_tool(
+        "search_products",
+        {"query": "Show me laptops."},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert shown.found is True
+    assert shown.ui_event is not None
+    assert shown.ui_event["kind"] == "products_list"
+    assert shown.ui_event["highlighted_product_id"] == shown.ui_event["items"][0]["id"]
+
+    # Pick non-first laptop too, to verify cart-first resolution beats generic catalog sorting
+    second_laptop = shown.payload["items"][1]
+    ctx.active_product_id = second_laptop["id"]
+    detail = execute_shopping_voice_tool(
+        "get_product_details",
+        {"product_id_or_title": "this"},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert detail.found is True
+    assert detail.ui_event is not None
+    assert detail.ui_event["kind"] == "product_detail"
+    assert detail.ui_event["product"]["id"] == second_laptop["id"]
+
+    # Step 1-3: Add two laptops -> cart v1, qty 2 -> validate_checkout v1
+    added = execute_shopping_voice_tool(
+        "add_to_cart",
+        {"product_id_or_title": second_laptop["id"], "quantity": 2},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert added.found is True
+    assert added.payload["cart_version"] == 1
+    assert added.payload["cart"]["item_count"] == 2
+    assert added.payload["cart"]["requires_fresh_confirmation"] is True
+
+    val_v1 = execute_shopping_voice_tool(
+        "validate_checkout",
+        {},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert val_v1.found is True
+    chk_v1 = val_v1.payload["checkout_id"]
+    assert val_v1.payload["cart_version"] == 1
+    assert val_v1.payload["item_count"] == 2
+
+    # Step 4-6: Customer says "Make that one." -> update_cart_quantity("that", 1)
+    updated = execute_shopping_voice_tool(
+        "update_cart_quantity",
+        {"product_id_or_title": "that", "quantity": 1},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert updated.found is True
+    assert updated.payload["cart_version"] == 2
+    assert updated.payload["invalidated_previous_checkout"] is True
+    assert updated.payload["cart"]["cart_version"] == 2
+    assert updated.payload["cart"]["item_count"] == 1
+    assert updated.payload["cart"]["items"][0]["product_id"] == second_laptop["id"]
+    assert updated.payload["cart"]["items"][0]["quantity"] == 1
+    assert updated.payload["cart"]["pending_checkout"] is None
+    assert updated.payload["cart"]["requires_fresh_confirmation"] is True
+    assert "fresh confirmation" in updated.insight.lower()
+
+    # Step 9 guard: Old checkout v1 or stale expected_cart_version=1 MUST be rejected
+    stale_try = execute_shopping_voice_tool(
+        "create_order",
+        {"checkout_id": chk_v1, "confirmed": True, "expected_cart_version": 1},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert stale_try.found is False
+    assert stale_try.payload["order_created"] is False
+
+    # Re-validate updated cart (v2, qty 1) -> wrong expected_cart_version must ALSO be blocked!
+    val_v2 = execute_shopping_voice_tool(
+        "validate_checkout",
+        {},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert val_v2.found is True
+    chk_v2 = val_v2.payload["checkout_id"]
+    assert val_v2.payload["cart_version"] == 2
+    assert val_v2.payload["item_count"] == 1
+    assert val_v2.payload["total_amount"] == second_laptop["price"]
+
+    wrong_ver_try = execute_shopping_voice_tool(
+        "create_order",
+        {"checkout_id": chk_v2, "confirmed": True, "expected_cart_version": 1},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert wrong_ver_try.payload["order_created"] is False
+    assert wrong_ver_try.payload["error_code"] == "STALE_CART_VERSION"
+
+    # Re-validate after stale rejection & confirm latest cart v2 -> demo order placed with qty 1
+    val_v2_fresh = execute_shopping_voice_tool(
+        "validate_checkout",
+        {},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    chk_v2_fresh = val_v2_fresh.payload["checkout_id"]
+
+    placed = execute_shopping_voice_tool(
+        "create_order",
+        {"checkout_id": chk_v2_fresh, "confirmed": True, "expected_cart_version": 2},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert placed.found is True
+    assert placed.payload["order_created"] is True
+    assert placed.payload["order"]["items"][0]["quantity"] == 1
+    assert placed.payload["cart"]["item_count"] == 0
+    assert placed.payload["cart"]["cart_version"] == 3
+
+    # Duplicate repeated confirmation for the same checkout MUST be rejected (zero duplicate orders)
+    dup_try = execute_shopping_voice_tool(
+        "create_order",
+        {"checkout_id": chk_v2_fresh, "confirmed": True, "expected_cart_version": 2},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert dup_try.found is False
+    assert dup_try.payload["order_created"] is False
+    assert dup_try.payload["error_code"] == "DUPLICATE_CONFIRMATION_BLOCKED"
+
+
+def test_voice_language_stability_noise_immunity_and_explicit_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Telugu/English consistency, noise & English-loanword immunity, and explicit switch sync."""
+    from app.services.live_voice_service import analyze_transcript_language_switch
+
+    # 1. Noise / filler / short product names never switch active language
+    assert analyze_transcript_language_switch("ok", "English") == (None, None)
+    assert analyze_transcript_language_switch("NovaBook Pro", "English") == (None, None)
+    assert analyze_transcript_language_switch("Make that one", "Telugu") == (None, None)
+    assert analyze_transcript_language_switch("Yes confirm", "Hindi") == (None, None)
+    assert analyze_transcript_language_switch("అ", "English") == (None, None)
+
+    # 2. Clear full Telugu phrase switches to Telugu cleanly
+    assert analyze_transcript_language_switch("నమస్కారం, నాకు ల్యాప్‌టాప్ కావాలి", "English") == (
+        "Telugu",
+        "detected_speech",
+    )
+
+    # 3. Explicit switch requests work regardless of previous language
+    assert analyze_transcript_language_switch("Switch to Hindi.", "Telugu") == (
+        "Hindi",
+        "explicit_request",
+    )
+    assert analyze_transcript_language_switch("Speak in Kannada please", "Hindi") == (
+        "Kannada",
+        "explicit_request",
+    )
+    assert analyze_transcript_language_switch("Switch to English", "Tamil") == (
+        "English",
+        "explicit_request",
+    )
+
+    # 4. Registered voice tool updates context & emits language_changed event
+    ctx = ShoppingVoiceSessionContext(session_id="lang-tool-test", language="English")
+    settings = _init_isolated_dbs(tmp_path)
+    lang_res = execute_shopping_voice_tool(
+        "set_conversation_language",
+        {"language": "hindi", "reason": "Customer requested Hindi"},
+        db_path=settings.commerce_database_path,
+        context=ctx,
+    )
+    assert lang_res.found is True
+    assert ctx.language == "Hindi"
+    assert lang_res.ui_event == {
+        "kind": "language_changed",
+        "language": "Hindi",
+        "source": "voice_tool",
+    }
+
+    # 5. Live WebSocket propagates spoken switch -> language_changed UI event + FunctionResponse lock
+    monkeypatch.setattr(live_voice_service, "get_settings", lambda: settings)
+
+    class _FakeLangLiveSession:
+        def __init__(self) -> None:
+            self.tool_responses: list[Any] = []
+            self.client_contents: list[Any] = []
+            self.turn_num = 0
+            self.tool_done = asyncio.Event()
+
+        async def send_realtime_input(self, **kwargs: Any) -> None:
+            _ = kwargs
+
+        async def send_client_content(self, **kwargs: Any) -> None:
+            self.client_contents.append(kwargs)
+
+        async def send_tool_response(self, *, function_responses: list[Any]) -> None:
+            self.tool_responses.extend(function_responses)
+            self.tool_done.set()
+
+        async def receive(self) -> AsyncIterator[Any]:
+            if self.turn_num > 0:
+                await asyncio.sleep(0.05)
+                return
+            self.turn_num += 1
+            # Customer explicitly says "Switch to Hindi."
+            yield SimpleNamespace(
+                tool_call=None,
+                tool_call_cancellation=None,
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    interim_input_transcription=None,
+                    input_transcription=SimpleNamespace(text="Switch to Hindi.", finished=True),
+                    output_transcription=SimpleNamespace(text="ज़रूर, अब मैं हिंदी में बात करूंगा।", finished=True),
+                    model_turn=None,
+                    turn_complete=True,
+                ),
+                go_away=None,
+            )
+            # Customer follows up with mixed English shopping phrase; stays locked in Hindi!
+            yield SimpleNamespace(
+                tool_call=SimpleNamespace(
+                    function_calls=[
+                        SimpleNamespace(id="c-hindi", name="search_products", args={"query": "laptop"})
+                    ]
+                ),
+                tool_call_cancellation=None,
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    interim_input_transcription=None,
+                    input_transcription=SimpleNamespace(text="Show laptops.", finished=True),
+                    output_transcription=None,
+                    model_turn=None,
+                    turn_complete=False,
+                ),
+                go_away=None,
+            )
+            await self.tool_done.wait()
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.session: _FakeLangLiveSession | None = None
+
+            @asynccontextmanager
+            async def _connect(*, model: str, config: types.LiveConnectConfig):
+                _ = (model, config)
+                self.session = _FakeLangLiveSession()
+                yield self.session
+
+            self.aio = SimpleNamespace(live=SimpleNamespace(connect=_connect))
+
+    fake_client = _FakeClient()
+    monkeypatch.setattr(
+        live_voice_service,
+        "_create_live_genai_client",
+        lambda *_args, **_kwargs: fake_client,
+    )
+
+    events: list[dict[str, Any]] = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/voice?mode=shopping&language=English&session_id=lang-ws") as ws:
+            for _ in range(15):
+                msg = ws.receive_json()
+                events.append(msg)
+                if msg.get("type") == "ui_event" and msg["event"].get("kind") == "products_list":
+                    break
+            ws.send_text(json.dumps({"type": "stop"}))
+
+    lang_events = [
+        e["event"] for e in events if e.get("type") == "ui_event" and e["event"].get("kind") == "language_changed"
+    ]
+    assert len(lang_events) == 1
+    assert lang_events[0]["language"] == "Hindi"
+    assert fake_client.session is not None
+    assert fake_client.session.tool_responses[0].response["result"]["active_conversation_language"] == "Hindi"

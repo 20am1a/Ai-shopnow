@@ -1094,6 +1094,113 @@ def _invalidate_active_checkouts(
     return len(active_rows)
 
 
+def _get_cart_version(conn: sqlite3.Connection, session_id: str) -> int:
+    try:
+        row = conn.execute(
+            "SELECT cart_version FROM cart_states WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    except Exception:
+        return 0
+    return int(row["cart_version"]) if row is not None else 0
+
+
+def _bump_cart_version(conn: sqlite3.Connection, session_id: str) -> int:
+    now = _now_iso()
+    conn.execute(
+        """
+        INSERT INTO cart_states (session_id, cart_version, updated_at)
+        VALUES (?, 1, ?)
+        ON CONFLICT (session_id) DO UPDATE SET
+            cart_version = cart_states.cart_version + 1,
+            updated_at = excluded.updated_at
+        """,
+        (session_id, now),
+    )
+    return _get_cart_version(conn, session_id)
+
+
+_CART_ANAPHORA_WORDS = {
+    "this",
+    "this one",
+    "this product",
+    "this item",
+    "that",
+    "that one",
+    "that product",
+    "that item",
+    "it",
+    "the item",
+    "the product",
+    "current",
+    "current product",
+    "last",
+    "last one",
+    "last item",
+    "same",
+    "same one",
+}
+
+
+def _resolve_cart_target_product(
+    conn: sqlite3.Connection,
+    session_id: str,
+    identifier: str,
+) -> dict[str, Any] | None:
+    """Resolve an item already in the customer's cart before scanning the full catalog."""
+    clean = (identifier or "").strip()
+    if not clean:
+        return None
+    cart_rows = conn.execute(
+        """
+        SELECT cp.*
+        FROM shopping_cart sc
+        JOIN catalog_products cp ON cp.id = sc.product_id
+        WHERE sc.session_id = ?
+        ORDER BY sc.updated_at DESC, sc.id DESC
+        """,
+        (session_id,),
+    ).fetchall()
+    if cart_rows:
+        low = clean.lower()
+        if low in _CART_ANAPHORA_WORDS:
+            return _serialize_catalog_row(cart_rows[0])
+        serialized = [_serialize_catalog_row(r) for r in cart_rows]
+        for item in serialized:
+            if item["id"].lower() == low or item["title"].lower() == low:
+                return item
+        for item in serialized:
+            hay = (
+                f"{item['title']} {item['brand']} {item['category']} "
+                f"{item['subcategory']} {item['fabric_or_spec']}"
+            ).lower()
+            if low in hay:
+                return item
+        raw_tokens = _extract_tokens(clean)
+        normalized_tokens: list[str] = []
+        for tok in raw_tokens:
+            normalized_tokens.append(tok)
+            if tok.endswith("es") and len(tok) > 3:
+                normalized_tokens.append(tok[:-2])
+            elif tok.endswith("s") and len(tok) > 2:
+                normalized_tokens.append(tok[:-1])
+        if normalized_tokens:
+            best_hits = 0
+            best_item: dict[str, Any] | None = None
+            for item in serialized:
+                hay = (
+                    f"{item['title']} {item['brand']} {item['category']} "
+                    f"{item['subcategory']} {item['fabric_or_spec']}"
+                ).lower()
+                hits = sum(1 for tok in set(normalized_tokens) if tok in hay)
+                if hits > best_hits:
+                    best_hits = hits
+                    best_item = item
+            if best_item is not None and best_hits > 0:
+                return best_item
+    return _resolve_single_product(conn, clean)
+
+
 def _compute_cart_hash(
     items: list[dict[str, Any]],
     customer_name: str,
@@ -1196,12 +1303,14 @@ def update_customer_profile(
             now,
         ),
     )
-    _invalidate_active_checkouts(
+    invalidated = _invalidate_active_checkouts(
         conn,
         session_id=session_id,
         actor="customer",
         reason="CUSTOMER_PROFILE_UPDATED",
     )
+    if invalidated > 0:
+        _bump_cart_version(conn, session_id)
     conn.commit()
     return get_customer_profile(conn, session_id=session_id)
 
@@ -1269,10 +1378,12 @@ def get_cart_summary(conn: sqlite3.Connection, session_id: str = "default") -> d
     )
     total_amount = round(subtotal + delivery_fee, 2)
     total_savings = max(0.0, round(total_mrp - subtotal, 2))
+    cart_version = _get_cart_version(conn, session_id)
+    cart_state_hash = _compute_cart_hash(items, "", "", "")
 
     pending = conn.execute(
         """
-        SELECT checkout_id, cart_hash, total_amount, customer_name, customer_phone, delivery_address, status, created_at
+        SELECT checkout_id, cart_version, cart_hash, total_amount, customer_name, customer_phone, delivery_address, status, created_at
         FROM pending_checkouts
         WHERE session_id = ? AND status = 'AWAITING_CONFIRMATION'
         ORDER BY created_at DESC LIMIT 1
@@ -1280,8 +1391,21 @@ def get_cart_summary(conn: sqlite3.Connection, session_id: str = "default") -> d
         (session_id,),
     ).fetchone()
 
+    pending_dict = dict(pending) if pending else None
+    confirmation_valid = bool(
+        items
+        and pending_dict is not None
+        and int(pending_dict.get("cart_version") or 0) == cart_version
+    )
+    if pending_dict is not None and not confirmation_valid:
+        pending_dict = None
+
     return {
         "session_id": session_id,
+        "cart_version": cart_version,
+        "cart_hash": cart_state_hash,
+        "confirmation_valid": confirmation_valid,
+        "requires_fresh_confirmation": bool(items and not confirmation_valid),
         "items": items,
         "item_count": total_units,
         "distinct_items": len(items),
@@ -1293,7 +1417,7 @@ def get_cart_summary(conn: sqlite3.Connection, session_id: str = "default") -> d
         "total_amount": total_amount,
         "currency": "INR",
         "stock_issues": stock_issues,
-        "pending_checkout": dict(pending) if pending else None,
+        "pending_checkout": pending_dict,
     }
 
 
@@ -1368,12 +1492,13 @@ def add_to_cart(
         """,
         (session_id, product["id"], variant, color, new_qty, now),
     )
-    _invalidate_active_checkouts(
+    invalidated_count = _invalidate_active_checkouts(
         conn,
         session_id=session_id,
         actor=actor,
         reason="CART_ITEM_ADDED",
     )
+    new_version = _bump_cart_version(conn, session_id)
     _record_audit_log(
         conn,
         session_id=session_id,
@@ -1385,6 +1510,7 @@ def add_to_cart(
             "color": color,
             "added_qty": qty,
             "resulting_qty": new_qty,
+            "cart_version": new_version,
         },
     )
     conn.commit()
@@ -1394,6 +1520,9 @@ def add_to_cart(
         "success": True,
         "message": f"Added {qty} x {product['title']} ({variant_desc}) at ₹{int(product['price']):,} each to cart.",
         "added_product": product,
+        "cart_version": new_version,
+        "invalidated_previous_checkout": invalidated_count > 0,
+        "fresh_confirmation_required": True,
         "cart": cart,
     }
 
@@ -1408,7 +1537,7 @@ def remove_from_cart(
     actor: str = "customer",
 ) -> dict[str, Any]:
     """Remove matching product line(s) from the shopping cart and invalidate pending checkout."""
-    product = _resolve_single_product(conn, product_id_or_title)
+    product = _resolve_cart_target_product(conn, session_id, product_id_or_title)
     target_id = product["id"] if product else product_id_or_title.strip()
 
     if selected_variant and selected_color is not None:
@@ -1434,24 +1563,34 @@ def remove_from_cart(
             "cart": get_cart_summary(conn, session_id),
         }
 
-    _invalidate_active_checkouts(
+    invalidated_count = _invalidate_active_checkouts(
         conn,
         session_id=session_id,
         actor=actor,
         reason="CART_ITEM_REMOVED",
     )
+    new_version = _bump_cart_version(conn, session_id)
     _record_audit_log(
         conn,
         session_id=session_id,
         action="CART_REMOVE",
         actor=actor,
-        details={"product_id": target_id, "variant": selected_variant, "color": selected_color},
+        details={
+            "product_id": target_id,
+            "variant": selected_variant,
+            "color": selected_color,
+            "cart_version": new_version,
+        },
     )
     conn.commit()
+    cart = get_cart_summary(conn, session_id)
     return {
         "success": True,
         "message": f"Removed {product['title'] if product else target_id} from cart.",
-        "cart": get_cart_summary(conn, session_id),
+        "cart_version": new_version,
+        "invalidated_previous_checkout": invalidated_count > 0,
+        "fresh_confirmation_required": bool(cart["items"]),
+        "cart": cart,
     }
 
 
@@ -1477,7 +1616,7 @@ def update_cart_quantity(
             actor=actor,
         )
 
-    product = _resolve_single_product(conn, product_id_or_title)
+    product = _resolve_cart_target_product(conn, session_id, product_id_or_title)
     if product is None:
         return {
             "success": False,
@@ -1504,7 +1643,7 @@ def update_cart_quantity(
         ).fetchone()
     else:
         target_row = conn.execute(
-            "SELECT id, selected_variant, selected_color FROM shopping_cart WHERE session_id = ? AND product_id = ? LIMIT 1",
+            "SELECT id, selected_variant, selected_color FROM shopping_cart WHERE session_id = ? AND product_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
             (session_id, product["id"]),
         ).fetchone()
 
@@ -1519,12 +1658,13 @@ def update_cart_quantity(
         "UPDATE shopping_cart SET quantity = ?, updated_at = ? WHERE id = ?",
         (qty, _now_iso(), target_row["id"]),
     )
-    _invalidate_active_checkouts(
+    invalidated_count = _invalidate_active_checkouts(
         conn,
         session_id=session_id,
         actor=actor,
         reason="CART_QUANTITY_UPDATED",
     )
+    new_version = _bump_cart_version(conn, session_id)
     _record_audit_log(
         conn,
         session_id=session_id,
@@ -1535,13 +1675,19 @@ def update_cart_quantity(
             "variant": target_row["selected_variant"],
             "color": target_row["selected_color"],
             "quantity": qty,
+            "cart_version": new_version,
         },
     )
     conn.commit()
+    cart = get_cart_summary(conn, session_id)
     return {
         "success": True,
-        "message": f"Updated {product['title']} quantity to {qty}.",
-        "cart": get_cart_summary(conn, session_id),
+        "message": f"Updated {product['title']} quantity to {qty}. Fresh confirmation required before ordering.",
+        "updated_product": product,
+        "cart_version": new_version,
+        "invalidated_previous_checkout": invalidated_count > 0,
+        "fresh_confirmation_required": True,
+        "cart": cart,
     }
 
 
@@ -1557,7 +1703,7 @@ def update_cart_variant(
     actor: str = "customer",
 ) -> dict[str, Any]:
     """Update selected size and/or colour of an existing cart line with strict catalog validation."""
-    product = _resolve_single_product(conn, product_id_or_title)
+    product = _resolve_cart_target_product(conn, session_id, product_id_or_title)
     if product is None:
         return {
             "success": False,
@@ -1630,12 +1776,13 @@ def update_cart_variant(
             (resolved_size, resolved_color, now, row["id"]),
         )
 
-    _invalidate_active_checkouts(
+    invalidated_count = _invalidate_active_checkouts(
         conn,
         session_id=session_id,
         actor=actor,
         reason="CART_VARIANT_UPDATED",
     )
+    new_version = _bump_cart_version(conn, session_id)
     _record_audit_log(
         conn,
         session_id=session_id,
@@ -1647,14 +1794,20 @@ def update_cart_variant(
             "old_color": row["selected_color"],
             "new_variant": resolved_size,
             "new_color": resolved_color,
+            "cart_version": new_version,
         },
     )
     conn.commit()
     variant_label = f"{resolved_size}, {resolved_color}" if resolved_color else resolved_size
+    cart = get_cart_summary(conn, session_id)
     return {
         "success": True,
-        "message": f"Updated {product['title']} option to {variant_label}.",
-        "cart": get_cart_summary(conn, session_id),
+        "message": f"Updated {product['title']} option to {variant_label}. Fresh confirmation required before ordering.",
+        "updated_product": product,
+        "cart_version": new_version,
+        "invalidated_previous_checkout": invalidated_count > 0,
+        "fresh_confirmation_required": True,
+        "cart": cart,
     }
 
 
@@ -1667,6 +1820,7 @@ def clear_cart(conn: sqlite3.Connection, session_id: str = "default", actor: str
         actor=actor,
         reason="CART_CLEARED",
     )
+    _bump_cart_version(conn, session_id)
     conn.commit()
     return get_cart_summary(conn, session_id)
 
@@ -1709,13 +1863,21 @@ def validate_checkout(
         reason="REPLACED_BY_NEW_CHECKOUT_VALIDATION",
     )
 
+    cart_version = int(cart["cart_version"])
     cart_hash = _compute_cart_hash(cart["items"], final_name, final_address, final_phone)
     checkout_id = f"CHK-{uuid.uuid4().hex[:8].upper()}"
     estimated_delivery = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%a, %d %b %Y")
     now = _now_iso()
 
+    item_lines_desc = "; ".join(
+        f"{int(it['quantity'])} x {it['title']} ({it['selected_variant']}"
+        f"{', ' + it['selected_color'] if it.get('selected_color') else ''}) = ₹{int(it['line_total']):,}"
+        for it in cart["items"]
+    )
+
     summary_payload = {
         "checkout_id": checkout_id,
+        "cart_version": cart_version,
         "items": cart["items"],
         "subtotal": cart["subtotal"],
         "delivery_fee": cart["delivery_fee"],
@@ -1730,13 +1892,14 @@ def validate_checkout(
     conn.execute(
         """
         INSERT INTO pending_checkouts (
-            checkout_id, session_id, cart_hash, summary_json, subtotal, delivery_fee,
+            checkout_id, session_id, cart_version, cart_hash, summary_json, subtotal, delivery_fee,
             total_amount, customer_name, customer_phone, delivery_address, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AWAITING_CONFIRMATION', ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AWAITING_CONFIRMATION', ?)
         """,
         (
             checkout_id,
             session_id,
+            cart_version,
             cart_hash,
             json.dumps(summary_payload),
             cart["subtotal"],
@@ -1755,6 +1918,7 @@ def validate_checkout(
         action="CHECKOUT_VALIDATED",
         actor=actor,
         details={
+            "cart_version": cart_version,
             "item_count": cart["item_count"],
             "subtotal": cart["subtotal"],
             "delivery_fee": cart["delivery_fee"],
@@ -1763,12 +1927,14 @@ def validate_checkout(
         },
     )
     conn.commit()
+    refreshed_cart = get_cart_summary(conn, session_id)
 
     return {
         "valid": True,
         "confirmation_required": True,
         "is_demo": True,
         "checkout_id": checkout_id,
+        "cart_version": cart_version,
         "cart_hash": cart_hash,
         "customer_name": final_name,
         "customer_phone": final_phone,
@@ -1780,10 +1946,12 @@ def validate_checkout(
         "total_savings": cart["total_savings"],
         "delivery_fee": cart["delivery_fee"],
         "total_amount": cart["total_amount"],
+        "cart": refreshed_cart,
         "message": (
-            f"Checkout {checkout_id} validated for demo order: {cart['item_count']} item(s), "
-            f"total ₹{cart['total_amount']:,.0f}, delivery to {final_name} ({final_phone}, {final_address}) "
-            f"expected by {estimated_delivery}. Please confirm explicitly before placing the demo order."
+            f"Checkout {checkout_id} (Cart v{cart_version}) validated for demo order: "
+            f"{item_lines_desc}. Total ₹{cart['total_amount']:,.0f}, delivery to {final_name} "
+            f"({final_phone}, {final_address}) expected by {estimated_delivery}. "
+            f"Please confirm explicitly before placing the demo order."
         ),
     }
 
@@ -1839,10 +2007,11 @@ def create_order(
     session_id: str = "default",
     checkout_id: str | None = None,
     confirmed: bool = False,
+    expected_cart_version: int | None = None,
     language_used: str = "English",
     actor: str = "customer",
 ) -> dict[str, Any]:
-    """Create a demo order strictly gated on explicit confirmation and unmodified cart snapshot."""
+    """Create a demo order strictly gated on explicit confirmation, cart version, and atomic claim."""
     if confirmed is not True:
         _record_audit_log(
             conn,
@@ -1880,23 +2049,37 @@ def create_order(
         ).fetchone()
 
     if pending is None or pending["status"] != "AWAITING_CONFIRMATION":
+        pending_status = pending["status"] if pending else None
+        action_name = (
+            "ORDER_BLOCKED_DUPLICATE_CONFIRMATION"
+            if pending_status in ("CONFIRMED", "PROCESSING")
+            else "ORDER_BLOCKED_NO_VALID_CHECKOUT"
+        )
         _record_audit_log(
             conn,
             session_id=session_id,
             checkout_id=checkout_id,
-            action="ORDER_BLOCKED_NO_VALID_CHECKOUT",
+            action=action_name,
             actor=actor,
-            details={"pending_status": pending["status"] if pending else None},
+            details={"pending_status": pending_status},
         )
         conn.commit()
+        if pending_status in ("CONFIRMED", "PROCESSING"):
+            return {
+                "order_created": False,
+                "confirmation_required": False,
+                "is_demo": True,
+                "error_code": "DUPLICATE_CONFIRMATION_BLOCKED",
+                "message": "This demo order confirmation was already processed. No duplicate order was created.",
+            }
         return {
             "order_created": False,
             "confirmation_required": True,
             "is_demo": True,
             "error_code": "NO_ACTIVE_CHECKOUT",
             "message": (
-                "No valid confirmation-pending checkout found. Please run validate_checkout first "
-                "and review the updated summary before confirming."
+                "No valid confirmation-pending checkout found (your cart changed or confirmation expired). "
+                "Please re-validate checkout and review the updated summary before confirming."
             ),
         }
 
@@ -1906,6 +2089,44 @@ def create_order(
             "order_created": False,
             "error_code": "EMPTY_CART",
             "message": "Your cart is currently empty. Cannot create a demo order.",
+        }
+
+    live_version = int(cart["cart_version"])
+    pending_version = (
+        int(pending["cart_version"])
+        if "cart_version" in pending.keys() and pending["cart_version"] is not None
+        else live_version
+    )
+    if (
+        expected_cart_version is not None and int(expected_cart_version) != live_version
+    ) or pending_version != live_version:
+        conn.execute(
+            "UPDATE pending_checkouts SET status = 'INVALIDATED', resolved_at = ? WHERE checkout_id = ?",
+            (_now_iso(), pending["checkout_id"]),
+        )
+        _record_audit_log(
+            conn,
+            session_id=session_id,
+            checkout_id=pending["checkout_id"],
+            action="ORDER_BLOCKED_STALE_CART_VERSION",
+            actor=actor,
+            details={
+                "expected_cart_version": expected_cart_version,
+                "pending_cart_version": pending_version,
+                "live_cart_version": live_version,
+            },
+        )
+        conn.commit()
+        return {
+            "order_created": False,
+            "confirmation_required": True,
+            "is_demo": True,
+            "error_code": "STALE_CART_VERSION",
+            "cart": cart,
+            "message": (
+                f"Your cart changed (now v{live_version} vs validated v{pending_version}). "
+                "Previous confirmation is invalid; please review the updated cart summary and confirm again."
+            ),
         }
 
     live_hash = _compute_cart_hash(
@@ -1933,6 +2154,7 @@ def create_order(
             "confirmation_required": True,
             "is_demo": True,
             "error_code": "CART_MODIFIED_AFTER_VALIDATION",
+            "cart": cart,
             "message": (
                 "Your cart or delivery address changed after checkout validation. "
                 "Please re-validate checkout and repeat the updated order summary for confirmation."
@@ -1946,6 +2168,33 @@ def create_order(
             "message": "Demo order blocked: " + "; ".join(cart["stock_issues"]),
         }
 
+    # Atomic single-winner lock prevents duplicate orders from rapid repeated confirmation turns.
+    claim = conn.execute(
+        """
+        UPDATE pending_checkouts
+        SET status = 'PROCESSING', resolved_at = ?
+        WHERE checkout_id = ? AND session_id = ? AND status = 'AWAITING_CONFIRMATION'
+        """,
+        (_now_iso(), pending["checkout_id"], session_id),
+    )
+    if claim.rowcount != 1:
+        _record_audit_log(
+            conn,
+            session_id=session_id,
+            checkout_id=pending["checkout_id"],
+            action="ORDER_BLOCKED_DUPLICATE_CLAIM",
+            actor=actor,
+            details={},
+        )
+        conn.commit()
+        return {
+            "order_created": False,
+            "confirmation_required": True,
+            "is_demo": True,
+            "error_code": "DUPLICATE_CONFIRMATION_BLOCKED",
+            "message": "This confirmation was already processed or superseded. No duplicate order was placed.",
+        }
+
     order_code = f"DEMO-ORD-{datetime.now(timezone.utc).strftime('%m%d')}-{uuid.uuid4().hex[:5].upper()}"
     estimated_delivery = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%a, %d %b %Y")
     now = _now_iso()
@@ -1954,15 +2203,16 @@ def create_order(
     conn.execute(
         """
         INSERT INTO demo_orders (
-            order_code, session_id, checkout_id, customer_name, customer_phone, delivery_address,
+            order_code, session_id, checkout_id, cart_version, customer_name, customer_phone, delivery_address,
             subtotal, delivery_fee, total_amount, status, estimated_delivery,
             language_used, is_demo, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         """,
         (
             order_code,
             session_id,
             pending["checkout_id"],
+            live_version,
             pending["customer_name"],
             pending_phone,
             pending["delivery_address"],
@@ -2011,6 +2261,7 @@ def create_order(
         (now, pending["checkout_id"]),
     )
     conn.execute("DELETE FROM shopping_cart WHERE session_id = ?", (session_id,))
+    _bump_cart_version(conn, session_id)
     _record_audit_log(
         conn,
         session_id=session_id,
@@ -2019,6 +2270,7 @@ def create_order(
         action="DEMO_ORDER_CREATED",
         actor=actor,
         details={
+            "cart_version": live_version,
             "total_amount": cart["total_amount"],
             "items_count": cart["item_count"],
             "language_used": language_used,
@@ -2028,11 +2280,13 @@ def create_order(
     conn.commit()
 
     order = _fetch_demo_order_by_code(conn, order_code)
+    post_order_cart = get_cart_summary(conn, session_id)
     return {
         "order_created": True,
         "is_demo": True,
         "payment_notice": "Demo order placed cleanly with zero real payment or card collection.",
         "order": order,
+        "cart": post_order_cart,
         "message": (
             f"Demo order {order_code} confirmed for ₹{cart['total_amount']:,.0f}! "
             f"Estimated demo delivery: {estimated_delivery}."

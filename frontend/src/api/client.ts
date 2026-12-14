@@ -535,18 +535,21 @@ export function placeShopDemoOrderApi(payload: {
   session_id?: string;
   checkout_id?: string;
   confirmed: boolean;
+  expected_cart_version?: number;
   language_used?: string;
 }): Promise<{
   order_created: boolean;
   is_demo: boolean;
   payment_notice: string;
   order: ShopDemoOrder;
+  cart?: ShopCartSummary;
   message: string;
 }> {
   return sendShopJson("/shop/orders", "POST", {
     session_id: payload.session_id ?? "default",
     checkout_id: payload.checkout_id,
     confirmed: payload.confirmed,
+    expected_cart_version: payload.expected_cart_version,
     language_used: payload.language_used ?? "English",
   });
 }

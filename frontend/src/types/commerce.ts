@@ -473,6 +473,7 @@ export interface ShopCartLine {
 
 export interface ShopPendingCheckout {
   checkout_id: string;
+  cart_version?: number;
   cart_hash: string;
   total_amount: number;
   customer_name: string;
@@ -484,6 +485,10 @@ export interface ShopPendingCheckout {
 
 export interface ShopCartSummary {
   session_id: string;
+  cart_version?: number;
+  cart_hash?: string;
+  confirmation_valid?: boolean;
+  requires_fresh_confirmation?: boolean;
   items: ShopCartLine[];
   item_count: number;
   distinct_items: number;
@@ -503,6 +508,7 @@ export interface ShopValidateCheckoutResponse {
   confirmation_required: boolean;
   is_demo: boolean;
   checkout_id: string;
+  cart_version?: number;
   cart_hash: string;
   customer_name: string;
   customer_phone?: string;
@@ -514,6 +520,7 @@ export interface ShopValidateCheckoutResponse {
   total_savings?: number;
   delivery_fee: number;
   total_amount: number;
+  cart?: ShopCartSummary;
   message: string;
 }
 

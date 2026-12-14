@@ -10,6 +10,7 @@ interface ProductCardProps {
   onAddToCart: (product: ShopProduct, variant?: string, color?: string) => void;
   isCompared?: boolean;
   onToggleCompare?: (productId: string) => void;
+  highlighted?: boolean;
 }
 
 export function ProductCard({
@@ -18,6 +19,7 @@ export function ProductCard({
   onAddToCart,
   isCompared = false,
   onToggleCompare,
+  highlighted = false,
 }: ProductCardProps) {
   const [selectedSize, setSelectedSize] = useState<string>(
     product.sizes[0] ?? "Standard",
@@ -41,9 +43,16 @@ export function ProductCard({
     product.fabric_or_spec;
 
   return (
-    <article className="aishop-card">
+    <article
+      className={`aishop-card${highlighted ? " aishop-card--highlighted" : ""}`}
+      data-highlighted={highlighted ? "true" : undefined}
+    >
       <div className="aishop-card__top-row">
-        {product.model_3d_url ? (
+        {highlighted ? (
+          <span className="aishop-card__pill aishop-card__pill--voice">
+            AI Voice Match
+          </span>
+        ) : product.model_3d_url ? (
           <span className="aishop-card__pill aishop-card__pill--3d">
             <Box size={11} /> 3D View
           </span>

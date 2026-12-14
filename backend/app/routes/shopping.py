@@ -60,6 +60,7 @@ class CreateOrderRequest(BaseModel):
     session_id: str = Field(default="default", min_length=1, max_length=64)
     checkout_id: str | None = Field(default=None, max_length=64)
     confirmed: bool = False
+    expected_cart_version: int | None = Field(default=None, ge=0)
     language_used: str = Field(default="English", max_length=32)
 
 
@@ -292,6 +293,7 @@ def place_demo_order(
         session_id=payload.session_id,
         checkout_id=payload.checkout_id,
         confirmed=payload.confirmed,
+        expected_cart_version=payload.expected_cart_version,
         language_used=payload.language_used,
         actor="storefront",
     )

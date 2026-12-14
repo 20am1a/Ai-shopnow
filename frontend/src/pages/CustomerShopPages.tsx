@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -47,6 +47,7 @@ import type {
 } from "../types/commerce";
 import type { PageId } from "../types/navigation";
 import { formatCurrency } from "../utils/format";
+import { isCheckoutValidForCart } from "../utils/voiceStateSync";
 
 /* ===================== 1. CATEGORIES PAGE ===================== */
 
@@ -167,6 +168,15 @@ export function ProductDetailsPage({
   const [viewMode, setViewMode] = useState<"3d" | "photos">(preferredViewMode);
   const [quantity, setQuantity] = useState<number>(1);
   const [retryNonce, setRetryNonce] = useState<number>(0);
+  const detailHeroRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!productId) return;
+    const raf = window.requestAnimationFrame(() => {
+      detailHeroRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [productId]);
 
   useEffect(() => {
     setViewMode(preferredViewMode);
@@ -258,7 +268,7 @@ export function ProductDetailsPage({
   if (product.material) specEntries.push(["Material", product.material]);
 
   return (
-    <div className="page-stack">
+    <div ref={detailHeroRef} className="page-stack">
       <div className="detail-breadcrumb-row">
         <button type="button" className="btn-secondary btn-sm" onClick={onBackToProducts}>
           <ArrowLeft size={14} /> Back to Products
@@ -803,6 +813,10 @@ export function CheckoutPage({
   const [confirmChecked, setConfirmChecked] = useState(false);
 
   useEffect(() => {
+    setConfirmChecked(false);
+  }, [pendingCheckout?.checkout_id, cart?.cart_version]);
+
+  useEffect(() => {
     if (profile) {
       setRecipientName(profile.full_name);
       setRecipientPhone(profile.phone);
@@ -811,6 +825,9 @@ export function CheckoutPage({
   }, [profile]);
 
   const items = cart?.items ?? [];
+  const validPendingCheckout = isCheckoutValidForCart(pendingCheckout, cart)
+    ? pendingCheckout
+    : null;
 
   return (
     <div className="page-stack">
@@ -913,15 +930,24 @@ export function CheckoutPage({
                 </button>
               </div>
 
-              {pendingCheckout && (
+              {cart?.requires_fresh_confirmation && !validPendingCheckout && (
+                <div className="glass-inset" style={{ padding: "12px 14px", borderRadius: "12px", border: "1px solid var(--accent-amber, #f59e0b)" }}>
+                  <strong>Cart Updated (v{cart.cart_version ?? 0}) — Fresh Confirmation Required</strong>
+                  <p className="mini-sub" style={{ marginTop: "4px" }}>
+                    Your cart items or quantities changed. Click Step 1 above to validate the revised order summary before confirming.
+                  </p>
+                </div>
+              )}
+
+              {validPendingCheckout && (
                 <div className="glass-inset checkout-step-card checkout-confirm-card">
                   <div className="title-row">
                     <ShieldCheck size={18} className="text-green" />
                     <h4>
-                      Step 2: Explicit Confirmation Required ({pendingCheckout.checkout_id})
+                      Step 2: Explicit Confirmation Required ({validPendingCheckout.checkout_id} · Cart v{validPendingCheckout.cart_version ?? cart?.cart_version ?? 0})
                     </h4>
                   </div>
-                  <p className="mini-sub">{pendingCheckout.message}</p>
+                  <p className="mini-sub">{validPendingCheckout.message}</p>
                   <label className="confirm-checkbox-row">
                     <input
                       type="checkbox"
@@ -930,7 +956,7 @@ export function CheckoutPage({
                     />
                     <span>
                       I confirm this is a <strong>Demo Order</strong> for{" "}
-                      <strong>{formatCurrency(pendingCheckout.total_amount)}</strong> and no real payment
+                      <strong>{formatCurrency(validPendingCheckout.total_amount)}</strong> and no real payment
                       is charged.
                     </span>
                   </label>
@@ -939,7 +965,7 @@ export function CheckoutPage({
                       type="button"
                       className="btn-primary"
                       disabled={busy || !confirmChecked}
-                      onClick={() => onConfirmDemoOrder(pendingCheckout.checkout_id)}
+                      onClick={() => onConfirmDemoOrder(validPendingCheckout.checkout_id)}
                     >
                       Yes, Confirm &amp; Place Demo Order
                     </button>
@@ -949,7 +975,7 @@ export function CheckoutPage({
                       disabled={busy}
                       onClick={() => {
                         setConfirmChecked(false);
-                        onCancelPendingCheckout(pendingCheckout.checkout_id);
+                        onCancelPendingCheckout(validPendingCheckout.checkout_id);
                       }}
                     >
                       No, Cancel Checkout

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -66,15 +67,104 @@ Product Discovery, Personalization & Alternatives Rules:
 - For "Show me similar products", "Find a cheaper alternative", "Find a better option", or "I want the cheapest matching product", call `find_similar_or_cheaper_products`.
 
 Interactive 3D & Live UI Controls:
-- When a customer says "Show me this product", "Show me this product in 3D", "Rotate it", "Show side angle", "Zoom in", "Show me another colour", or "Show me my cart", call `control_product_view` with the matching action so the screen updates live!
+- When a customer says "Show me laptops", "Find shirts under 1000", etc., call `search_products` (or `get_product_recommendations`) so matching product cards display automatically.
+- When a customer says "Show me this product", "Display this phone", "Show me this product in 3D", "Rotate it", "Show side angle", "Zoom in", "Show me another colour", or "Show me my cart", call `get_product_details` or `control_product_view` with the matching action so the screen updates and scrolls live!
 - Only confirm 3D viewing when `model_3d_available` is true (`model_3d_url` present). If 3D is unavailable for that item, state that clearly and guide them to its interactive zoom image gallery.
 
-Mandatory Cart & Order Safety Protocol:
-1. For multi-item additions, call `add_to_cart` separately for each item using validated size/colour and never supply prices.
-2. When changing size/colour in cart, call `update_cart_variant`. When changing quantity or removing ("Remove the second product"), call `update_cart_quantity` or `remove_from_cart`.
-3. For checkout or final amount, call `get_cart_summary` or `validate_checkout`.
+Language Consistency & Mixed-Language Stability Rules:
+- Supported Languages ONLY: English, Telugu, Hindi, Kannada, and Tamil.
+- Stay strictly in the active conversation language specified in ACTIVE LANGUAGE LOCK below.
+- NEVER switch languages due to background noise, ambient sounds, pauses, short utterances ("ok", "yes", "hmm", "one", "two"), Indian accents, brand/product names ("Kurti", "NovaBook", "Puma"), or occasional English shopping terms ("laptop", "cart", "price", "confirm", "make that one").
+- Treat mixed-language speech (for example Telugu or Hindi mixed with English product words) as continuing the active conversation language.
+- Switch languages ONLY when the customer explicitly asks ("Switch to Hindi", "Speak in Telugu", etc.) OR clearly speaks a full, unambiguous sentence in another supported language. Whenever switching languages, immediately call `set_conversation_language` so the UI language indicator and backend stay synchronized.
+
+Mandatory Cart Version & Fresh Confirmation Protocol:
+1. For additions, call `add_to_cart` separately for each item using validated size/colour and never supply prices.
+2. When modifying quantity or removing items (including "Make that one", "Change quantity to 1", "Remove the second product"), immediately call `update_cart_quantity`, `update_cart_variant`, or `remove_from_cart`.
+3. IMPORTANT AFTER EVERY CART MODIFICATION: Whenever cart contents, quantities, or variants change, ANY prior checkout or confirmation becomes invalid immediately. Read back the REVISED cart summary (exact item names, updated quantities, unit prices, subtotal, delivery fee, and new INR total), call `validate_checkout` to generate a fresh `checkout_id` tied to the new `cart_version`, and ask for FRESH spoken confirmation before placing any order.
 4. After `validate_checkout`, read back EVERY item, variant (size/colour), quantity, unit price, delivery fee, final payable total in INR, mobile number, delivery address, and estimated delivery date, note it is a Demo Order (no real card payment), and ask: "Should I confirm and place this demo order?"
-5. ONLY call `create_order(confirmed=True, ...)` AFTER clear explicit confirmation. If they decline or cancel, call `create_order(confirmed=False, cancel_requested=True)`."""
+5. ONLY call `create_order(confirmed=True, checkout_id=..., expected_cart_version=..., ...)` AFTER clear explicit confirmation of the LATEST cart summary. Never reuse an old confirmation after a cart change. If they decline or cancel, call `create_order(confirmed=False, cancel_requested=True)`."""
+
+
+_EXPLICIT_SWITCH_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(
+        r"\b(?:switch|change|talk|speak|reply|respond|answer|explain|use|continue)"
+        r"(?:\s+(?:our\s+)?(?:conversation\s+)?language)?(?:\s+(?:to|in))?\s+"
+        r"(english|telugu|hindi|kannada|tamil)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:in\s+)?(english|telugu|hindi|kannada|tamil)(?:\s+please|\s+only)?[.!?\s]*$",
+        re.IGNORECASE,
+    ),
+]
+
+_NATIVE_SWITCH_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Telugu", ("తెలుగులో మాట్లాడ", "తెలుగులో చెప్ప", "telugu lo")),
+    ("Hindi", ("हिंदी में बात", "हिन्दी में बात", "हिंदी में बोल", "हिन्दी में बोल", "hindi mein", "hindi me baat")),
+    ("Kannada", ("ಕನ್ನಡದಲ್ಲಿ ಮಾತ", "ಕನ್ನಡದಲ್ಲಿ ಹೇಳ", "kannada dalli")),
+    ("Tamil", ("தமிழில் பேசு", "தமிழில் சொல்ல", "tamilil pesu")),
+)
+
+
+def analyze_transcript_language_switch(
+    text: str,
+    current_language: str,
+) -> tuple[str | None, str | None]:
+    """Detect intentional language switches while ignoring noise, short filler, and English loanwords."""
+    clean = (text or "").strip()
+    if not clean:
+        return (None, None)
+
+    active = current_language if current_language in ALLOWED_LIVE_LANGUAGES else "English"
+
+    for pattern in _EXPLICIT_SWITCH_PATTERNS:
+        match = pattern.search(clean)
+        if match:
+            requested = match.group(1).strip().capitalize()
+            if requested in ALLOWED_LIVE_LANGUAGES:
+                return (requested, "explicit_request") if requested != active else (None, None)
+
+    low = clean.lower()
+    for target_lang, markers in _NATIVE_SWITCH_HINTS:
+        if any(marker in low for marker in markers):
+            return (target_lang, "explicit_request") if target_lang != active else (None, None)
+
+    # Ignore short bursts/background noise (< 6 native-script letters) and avoid auto-switching
+    # non-English conversations back to English when users mix English product words.
+    script_counts = {
+        "Telugu": sum(1 for ch in clean if "\u0C00" <= ch <= "\u0C7F"),
+        "Hindi": sum(1 for ch in clean if "\u0900" <= ch <= "\u097F"),
+        "Kannada": sum(1 for ch in clean if "\u0C80" <= ch <= "\u0CFF"),
+        "Tamil": sum(1 for ch in clean if "\u0B80" <= ch <= "\u0BFF"),
+    }
+    latin_count = sum(1 for ch in clean if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    dominant_script, dominant_count = max(script_counts.items(), key=lambda pair: pair[1])
+    total_alpha = sum(script_counts.values()) + latin_count
+    word_count = len(clean.split())
+
+    if (
+        dominant_count >= 6
+        and total_alpha > 0
+        and (dominant_count / total_alpha) >= 0.55
+        and (word_count >= 2 or dominant_count >= 10)
+    ):
+        if dominant_script != active:
+            return (dominant_script, "detected_speech")
+
+    return (None, None)
+
+
+def _merge_transcript_chunk(buffer_text: str, chunk: str) -> str:
+    if not chunk:
+        return buffer_text
+    if not buffer_text:
+        return chunk
+    if chunk.startswith(buffer_text):
+        return chunk
+    if buffer_text.startswith(chunk):
+        return buffer_text
+    return f"{buffer_text}{chunk}"
 
 
 def _create_live_genai_client(api_key: str, api_version: str | None) -> genai.Client:
@@ -112,11 +202,33 @@ def build_live_connect_config(
         tools = get_live_tool_declarations()
 
     instruction = base_instruction
-    if selected_language != "English":
+    if selected_mode == "shopping":
+        instruction = (
+            f"{base_instruction}\n\n"
+            f"ACTIVE LANGUAGE LOCK: natural {selected_language}.\n"
+            f"Always respond strictly in natural {selected_language} across all turns, tool summaries, "
+            f"and confirmations unless the customer explicitly asks to switch languages or clearly speaks "
+            f"a full sentence in another supported language."
+        )
+    elif selected_language != "English":
         instruction = (
             f"{base_instruction}\n\n"
             f"Language preference: Prefer responding clearly in natural {selected_language} unless the user explicitly asks for another language."
         )
+
+    realtime_input_cfg = (
+        types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                disabled=False,
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                prefix_padding_ms=80,
+                silence_duration_ms=450,
+            )
+        )
+        if selected_mode == "shopping"
+        else None
+    )
 
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
@@ -130,6 +242,7 @@ def build_live_connect_config(
         ),
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        realtime_input_config=realtime_input_cfg,
         tools=tools,
     )
 
@@ -306,6 +419,23 @@ async def _forward_client_to_gemini(
             if action == "text_prompt":
                 prompt_text = str(control.get("text") or "").strip()
                 if prompt_text:
+                    if shopping_context is not None:
+                        next_lang, switch_reason = analyze_transcript_language_switch(
+                            prompt_text, shopping_context.language
+                        )
+                        if next_lang is not None:
+                            shopping_context.language = next_lang
+                            await _safe_send_json(
+                                websocket,
+                                {
+                                    "type": "ui_event",
+                                    "event": {
+                                        "kind": "language_changed",
+                                        "language": next_lang,
+                                        "source": switch_reason or "text_prompt",
+                                    },
+                                },
+                            )
                     await tool_exec_gate.wait()
                     if stop_event.is_set():
                         return
@@ -414,11 +544,19 @@ async def _handle_tool_call(
                     },
                 )
 
+            tool_result = dict(outcome.payload) if isinstance(outcome.payload, dict) else {"value": outcome.payload}
+            if mode == "shopping" and shopping_context is not None:
+                tool_result["active_conversation_language"] = shopping_context.language
+                tool_result["language_directive"] = (
+                    f"Respond strictly in natural {shopping_context.language} only. "
+                    "Do not switch to English or any other language."
+                )
+
             function_responses.append(
                 types.FunctionResponse(
                     id=call_id or None,
                     name=tool_name,
-                    response={"result": outcome.payload},
+                    response={"result": tool_result},
                 )
             )
 
@@ -439,6 +577,7 @@ async def _forward_gemini_to_client(
     shopping_context: ShoppingVoiceSessionContext | None = None,
 ) -> None:
     """Stream Gemini Live audio, transcriptions, tool calls, and interruptions back to browser."""
+    turn_input_buffer = ""
     while not stop_event.is_set():
         received_any = False
         async for response in session.receive():
@@ -478,6 +617,7 @@ async def _forward_gemini_to_client(
             server_content = getattr(response, "server_content", None)
             if server_content is not None:
                 if getattr(server_content, "interrupted", False):
+                    turn_input_buffer = ""
                     await _safe_send_json(websocket, {"type": "interrupted"})
 
                 interim_input = getattr(server_content, "interim_input_transcription", None)
@@ -494,15 +634,51 @@ async def _forward_gemini_to_client(
 
                 input_tx = getattr(server_content, "input_transcription", None)
                 if input_tx and getattr(input_tx, "text", None):
+                    tx_finished = bool(getattr(input_tx, "finished", False))
+                    turn_input_buffer = _merge_transcript_chunk(turn_input_buffer, input_tx.text)
                     await _safe_send_json(
                         websocket,
                         {
                             "type": "input_transcript",
                             "text": input_tx.text,
-                            "finished": bool(getattr(input_tx, "finished", False)),
+                            "finished": tx_finished,
                             "interim": False,
                         },
                     )
+                    if mode == "shopping" and shopping_context is not None and tx_finished:
+                        next_lang, switch_reason = analyze_transcript_language_switch(
+                            turn_input_buffer, shopping_context.language
+                        )
+                        if next_lang is not None:
+                            shopping_context.language = next_lang
+                            await _safe_send_json(
+                                websocket,
+                                {
+                                    "type": "ui_event",
+                                    "event": {
+                                        "kind": "language_changed",
+                                        "language": next_lang,
+                                        "source": switch_reason or "detected_speech",
+                                    },
+                                },
+                            )
+                            if hasattr(session, "send_client_content"):
+                                async with send_lock:
+                                    await session.send_client_content(
+                                        turns=types.Content(
+                                            role="user",
+                                            parts=[
+                                                types.Part(
+                                                    text=(
+                                                        f"[System note: Active language locked to {next_lang}. "
+                                                        f"Respond strictly in natural {next_lang} unless explicitly asked otherwise.]"
+                                                    )
+                                                )
+                                            ],
+                                        ),
+                                        turn_complete=False,
+                                    )
+                        turn_input_buffer = ""
 
                 output_tx = getattr(server_content, "output_transcription", None)
                 if output_tx and getattr(output_tx, "text", None):
@@ -523,6 +699,24 @@ async def _forward_gemini_to_client(
                             await _safe_send_bytes(websocket, inline_data.data)
 
                 if getattr(server_content, "turn_complete", False):
+                    if mode == "shopping" and shopping_context is not None and turn_input_buffer:
+                        next_lang, switch_reason = analyze_transcript_language_switch(
+                            turn_input_buffer, shopping_context.language
+                        )
+                        if next_lang is not None:
+                            shopping_context.language = next_lang
+                            await _safe_send_json(
+                                websocket,
+                                {
+                                    "type": "ui_event",
+                                    "event": {
+                                        "kind": "language_changed",
+                                        "language": next_lang,
+                                        "source": switch_reason or "detected_speech",
+                                    },
+                                },
+                            )
+                    turn_input_buffer = ""
                     await _safe_send_json(websocket, {"type": "turn_complete"})
 
             if getattr(response, "go_away", None):

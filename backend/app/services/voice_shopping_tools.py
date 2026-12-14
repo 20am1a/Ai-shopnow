@@ -28,6 +28,7 @@ ALLOWED_SHOPPING_TOOL_NAMES = (
     "get_product_recommendations",
     "find_similar_or_cheaper_products",
     "remember_shopping_preference",
+    "set_conversation_language",
     "control_product_view",
     "add_to_cart",
     "remove_from_cart",
@@ -38,6 +39,8 @@ ALLOWED_SHOPPING_TOOL_NAMES = (
     "create_order",
     "get_order_status",
 )
+
+SUPPORTED_CONVERSATION_LANGUAGES = ("English", "Telugu", "Hindi", "Kannada", "Tamil")
 
 
 class _StrictArgs(BaseModel):
@@ -132,6 +135,7 @@ class CreateOrderArgs(_StrictArgs):
     checkout_id: str | None = Field(default=None, max_length=64)
     confirmed: bool = False
     cancel_requested: bool = False
+    expected_cart_version: int | None = Field(default=None, ge=0)
     language_used: str = Field(default="English", max_length=32)
 
 
@@ -162,14 +166,21 @@ class ControlProductViewArgs(_StrictArgs):
     color: str | None = Field(default=None, max_length=40)
 
 
+class SetLanguageArgs(_StrictArgs):
+    language: str = Field(..., min_length=3, max_length=32)
+    reason: str | None = Field(default=None, max_length=120)
+
+
 @dataclass
 class ShoppingVoiceSessionContext:
-    """Mutable per-WebSocket-session context for natural references and session-only preferences."""
+    """Mutable per-WebSocket-session context for natural references, language lock, and session preferences."""
 
     session_id: str = "default"
     language: str = "English"
     last_listed_product_ids: list[str] = field(default_factory=list)
     last_cart_product_ids: list[str] = field(default_factory=list)
+    last_cart_product_id: str | None = None
+    last_checkout_id: str | None = None
     active_product_id: str | None = None
     preferred_color: str | None = None
     preferred_budget: float | None = None
@@ -226,7 +237,26 @@ _ORDINAL_MAP: dict[str, int] = {
 }
 
 
-_ACTIVE_REF_WORDS = {"this", "this one", "this product", "it", "current", "current product"}
+_ACTIVE_REF_WORDS = {
+    "this",
+    "this one",
+    "this product",
+    "this item",
+    "that",
+    "that one",
+    "that product",
+    "that item",
+    "it",
+    "the item",
+    "the product",
+    "current",
+    "current product",
+    "last",
+    "last one",
+    "last item",
+    "same",
+    "same one",
+}
 
 
 def _resolve_ordinal_identifier(
@@ -239,12 +269,23 @@ def _resolve_ordinal_identifier(
         return raw_identifier
     low = raw_identifier.strip().lower()
     if low in _ACTIVE_REF_WORDS:
-        if context.active_product_id:
-            return context.active_product_id
-        if prefer_cart and context.last_cart_product_ids:
-            return context.last_cart_product_ids[0]
-        if context.last_listed_product_ids:
-            return context.last_listed_product_ids[0]
+        if prefer_cart:
+            if (
+                context.last_cart_product_id
+                and context.last_cart_product_id in context.last_cart_product_ids
+            ):
+                return context.last_cart_product_id
+            if context.last_cart_product_ids:
+                return context.last_cart_product_ids[-1]
+            if context.active_product_id:
+                return context.active_product_id
+        else:
+            if context.active_product_id:
+                return context.active_product_id
+            if context.last_listed_product_ids:
+                return context.last_listed_product_ids[0]
+            if context.last_cart_product_ids:
+                return context.last_cart_product_ids[-1]
     pool = (
         context.last_cart_product_ids
         if prefer_cart and context.last_cart_product_ids
@@ -439,14 +480,16 @@ def get_shopping_live_tool_declarations() -> list[types.Tool]:
                     name="create_order",
                     description=(
                         "Place a simulated demo order ONLY AFTER the customer gave clear explicit affirmative confirmation "
-                        "('Yes, confirm', etc.) following validate_checkout read-back. Set cancel_requested=true if the customer says No or cancels."
+                        "('Yes, confirm', etc.) following the latest validate_checkout read-back. Pass expected_cart_version from the latest summary. "
+                        "Set cancel_requested=true if the customer says No or cancels."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
-                            "checkout_id": types.Schema(type=types.Type.STRING, description="Checkout ID from validate_checkout."),
-                            "confirmed": types.Schema(type=types.Type.BOOLEAN, description="MUST be true ONLY when customer explicitly confirmed."),
+                            "checkout_id": types.Schema(type=types.Type.STRING, description="Checkout ID from latest validate_checkout."),
+                            "confirmed": types.Schema(type=types.Type.BOOLEAN, description="MUST be true ONLY when customer explicitly confirmed the latest cart."),
                             "cancel_requested": types.Schema(type=types.Type.BOOLEAN, description="Set true if customer said no / cancelled checkout."),
+                            "expected_cart_version": types.Schema(type=types.Type.INTEGER, description="Cart version from latest validate_checkout or cart summary to prevent stale confirmation."),
                             "language_used": types.Schema(type=types.Type.STRING, description="Language of the conversation (English, Telugu, Hindi, Kannada, Tamil)."),
                         },
                         required=["confirmed"],
@@ -489,6 +532,27 @@ def get_shopping_live_tool_declarations() -> list[types.Tool]:
                             "color": types.Schema(type=types.Type.STRING, description="Optional colour filter."),
                             "limit": types.Schema(type=types.Type.INTEGER, description="Max items (1-10)."),
                         },
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="set_conversation_language",
+                    description=(
+                        "Switch and lock the active conversation language ONLY when the customer explicitly requests another language "
+                        "(e.g. 'Switch to Hindi', 'Speak in Telugu') or speaks a clear full request in another supported language."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "language": types.Schema(
+                                type=types.Type.STRING,
+                                description="Must be one of: English, Telugu, Hindi, Kannada, Tamil.",
+                            ),
+                            "reason": types.Schema(
+                                type=types.Type.STRING,
+                                description="Why the language switch occurred (e.g. explicit customer request).",
+                            ),
+                        },
+                        required=["language"],
                     ),
                 ),
                 types.FunctionDeclaration(
@@ -572,6 +636,41 @@ def execute_shopping_voice_tool(
                 ui_event={"kind": "preferences_updated", "preferences": prefs},
             )
 
+        if tool_name == "set_conversation_language":
+            parsed = SetLanguageArgs(**args)
+            canonical = next(
+                (lang for lang in SUPPORTED_CONVERSATION_LANGUAGES if lang.lower() == parsed.language.lower()),
+                None,
+            )
+            if canonical is None:
+                return ShoppingToolOutcome(
+                    tool_name=tool_name,
+                    status="error",
+                    found=False,
+                    summary=f"Unsupported language '{parsed.language}'. Supported languages are English, Telugu, Hindi, Kannada, and Tamil.",
+                    payload={"error": f"Unsupported language '{parsed.language}'."},
+                )
+            previous_lang = context.language if context else "English"
+            if context is not None:
+                context.language = canonical
+            return ShoppingToolOutcome(
+                tool_name=tool_name,
+                status="completed",
+                found=True,
+                summary=f"Conversation language locked to {canonical}.",
+                insight=f"Respond strictly in natural {canonical} from now on.",
+                payload={
+                    "previous_language": previous_lang,
+                    "active_language": canonical,
+                    "reason": parsed.reason or "customer_request",
+                },
+                ui_event={
+                    "kind": "language_changed",
+                    "language": canonical,
+                    "source": "voice_tool",
+                },
+            )
+
         # Read-only tools enforce PRAGMA query_only = ON
         if tool_name == "search_products":
             parsed = SearchProductsArgs(**args)
@@ -628,6 +727,8 @@ def execute_shopping_voice_tool(
                         "kind": "products_list",
                         "title": "Matching Products" if found else "Closest Catalog Alternatives",
                         "items": display_items,
+                        "highlighted_product_id": display_items[0]["id"],
+                        "display_mode": "detail" if found and len(display_items) == 1 else "list",
                     }
                     if display_items
                     else None
@@ -897,6 +998,7 @@ def execute_shopping_voice_tool(
         # State-mutating Cart / Checkout / Demo Order tools
         conn = get_commerce_connection(db_path)
         try:
+            active_lang = context.language if context else "English"
             if tool_name == "add_to_cart":
                 parsed = AddToCartArgs(**args)
                 resolved_id = _resolve_ordinal_identifier(parsed.product_id_or_title, context)
@@ -911,14 +1013,29 @@ def execute_shopping_voice_tool(
                 )
                 ok = bool(res["success"])
                 _sync_cart_context(context, res.get("cart"))
+                if context is not None and ok and res.get("added_product"):
+                    context.active_product_id = res["added_product"]["id"]
+                    context.last_cart_product_id = res["added_product"]["id"]
+                    context.last_checkout_id = None
+                cart_data = res["cart"]
                 return ShoppingToolOutcome(
                     tool_name=tool_name,
                     status="completed" if ok else "not_found",
                     found=ok,
                     summary=res["message"],
+                    insight=(
+                        f"Cart v{cart_data.get('cart_version', 0)} updated to {cart_data['item_count']} item(s), "
+                        f"total ₹{cart_data['total_amount']:,.0f}. Read back updated cart in {active_lang}."
+                        if ok
+                        else res["message"]
+                    ),
                     payload=res,
-                    metrics={"cart_items": res["cart"]["item_count"], "total_inr": res["cart"]["total_amount"]},
-                    ui_event={"kind": "cart_updated", "cart": res["cart"]},
+                    metrics={
+                        "cart_items": cart_data["item_count"],
+                        "total_inr": cart_data["total_amount"],
+                        "cart_version": cart_data.get("cart_version", 0),
+                    },
+                    ui_event={"kind": "cart_updated", "cart": cart_data},
                 )
 
             if tool_name == "remove_from_cart":
@@ -936,14 +1053,29 @@ def execute_shopping_voice_tool(
                 )
                 ok = bool(res["success"])
                 _sync_cart_context(context, res.get("cart"))
+                if context is not None and ok:
+                    context.last_checkout_id = None
+                    if not res["cart"].get("items"):
+                        context.last_cart_product_id = None
+                cart_data = res["cart"]
                 return ShoppingToolOutcome(
                     tool_name=tool_name,
                     status="completed" if ok else "not_found",
                     found=ok,
                     summary=res["message"],
+                    insight=(
+                        f"Cart v{cart_data.get('cart_version', 0)} now has {cart_data['item_count']} item(s), "
+                        f"total ₹{cart_data['total_amount']:,.0f}. Fresh confirmation required before ordering."
+                        if ok
+                        else res["message"]
+                    ),
                     payload=res,
-                    metrics={"cart_items": res["cart"]["item_count"], "total_inr": res["cart"]["total_amount"]},
-                    ui_event={"kind": "cart_updated", "cart": res["cart"]},
+                    metrics={
+                        "cart_items": cart_data["item_count"],
+                        "total_inr": cart_data["total_amount"],
+                        "cart_version": cart_data.get("cart_version", 0),
+                    },
+                    ui_event={"kind": "cart_updated", "cart": cart_data},
                 )
 
             if tool_name == "update_cart_quantity":
@@ -962,14 +1094,33 @@ def execute_shopping_voice_tool(
                 )
                 ok = bool(res["success"])
                 _sync_cart_context(context, res.get("cart"))
+                if context is not None and ok:
+                    context.last_checkout_id = None
+                    if res.get("updated_product"):
+                        context.active_product_id = res["updated_product"]["id"]
+                        context.last_cart_product_id = res["updated_product"]["id"]
+                    elif not res["cart"].get("items"):
+                        context.last_cart_product_id = None
+                cart_data = res["cart"]
                 return ShoppingToolOutcome(
                     tool_name=tool_name,
                     status="completed" if ok else "not_found",
                     found=ok,
                     summary=res["message"],
+                    insight=(
+                        f"Cart v{cart_data.get('cart_version', 0)} updated: {cart_data['item_count']} unit(s), "
+                        f"total ₹{cart_data['total_amount']:,.0f}. Any previous confirmation is invalidated; "
+                        f"read back the revised cart summary in {active_lang} and request fresh confirmation via validate_checkout."
+                        if ok
+                        else res["message"]
+                    ),
                     payload=res,
-                    metrics={"cart_items": res["cart"]["item_count"], "total_inr": res["cart"]["total_amount"]},
-                    ui_event={"kind": "cart_updated", "cart": res["cart"]},
+                    metrics={
+                        "cart_items": cart_data["item_count"],
+                        "total_inr": cart_data["total_amount"],
+                        "cart_version": cart_data.get("cart_version", 0),
+                    },
+                    ui_event={"kind": "cart_updated", "cart": cart_data},
                 )
 
             if tool_name == "update_cart_variant":
@@ -989,14 +1140,29 @@ def execute_shopping_voice_tool(
                 )
                 ok = bool(res["success"])
                 _sync_cart_context(context, res.get("cart"))
+                if context is not None and ok:
+                    context.last_checkout_id = None
+                    if res.get("updated_product"):
+                        context.active_product_id = res["updated_product"]["id"]
+                        context.last_cart_product_id = res["updated_product"]["id"]
+                cart_data = res["cart"]
                 return ShoppingToolOutcome(
                     tool_name=tool_name,
                     status="completed" if ok else "error",
                     found=ok,
                     summary=res["message"],
+                    insight=(
+                        f"Cart v{cart_data.get('cart_version', 0)} option updated; read back updated summary in {active_lang} and ask fresh confirmation."
+                        if ok
+                        else res["message"]
+                    ),
                     payload=res,
-                    metrics={"cart_items": res["cart"]["item_count"], "total_inr": res["cart"]["total_amount"]},
-                    ui_event={"kind": "cart_updated", "cart": res["cart"]},
+                    metrics={
+                        "cart_items": cart_data["item_count"],
+                        "total_inr": cart_data["total_amount"],
+                        "cart_version": cart_data.get("cart_version", 0),
+                    },
+                    ui_event={"kind": "cart_updated", "cart": cart_data},
                 )
 
             if tool_name == "validate_checkout":
@@ -1010,14 +1176,22 @@ def execute_shopping_voice_tool(
                     actor="voice_assistant",
                 )
                 ok = bool(res["valid"])
+                if context is not None and ok:
+                    context.last_checkout_id = res["checkout_id"]
                 return ShoppingToolOutcome(
                     tool_name=tool_name,
                     status="completed" if ok else "error",
                     found=ok,
                     summary=res["message"],
-                    insight="Read back items, quantities, total INR, and delivery address clearly, then ask customer to confirm.",
+                    insight=(
+                        f"Read back items, quantities, total INR, and delivery address clearly in {active_lang}, "
+                        "then ask customer for explicit confirmation."
+                    ),
                     payload=res,
-                    metrics={"total_inr": res.get("total_amount", 0)} if ok else {},
+                    metrics={
+                        "total_inr": res.get("total_amount", 0),
+                        "cart_version": res.get("cart_version", 0),
+                    } if ok else {},
                     ui_event={"kind": "checkout_pending", "checkout": res} if ok else None,
                 )
 
@@ -1031,6 +1205,8 @@ def execute_shopping_voice_tool(
                         actor="voice_assistant",
                         reason="Customer said No / cancelled during voice confirmation",
                     )
+                    if context is not None:
+                        context.last_checkout_id = None
                     return ShoppingToolOutcome(
                         tool_name=tool_name,
                         status="completed",
@@ -1045,10 +1221,16 @@ def execute_shopping_voice_tool(
                     session_id=session_id,
                     checkout_id=parsed.checkout_id,
                     confirmed=parsed.confirmed,
-                    language_used=parsed.language_used or (context.language if context else "English"),
+                    expected_cart_version=parsed.expected_cart_version,
+                    language_used=parsed.language_used or active_lang,
                     actor="voice_assistant",
                 )
                 created = bool(res.get("order_created"))
+                if created:
+                    _sync_cart_context(context, res.get("cart"))
+                    if context is not None:
+                        context.last_checkout_id = None
+                        context.last_cart_product_id = None
                 return ShoppingToolOutcome(
                     tool_name=tool_name,
                     status="completed" if created else "error",
@@ -1056,7 +1238,11 @@ def execute_shopping_voice_tool(
                     summary=res["message"],
                     payload=res,
                     metrics={"total_inr": res["order"]["total_amount"]} if created and res.get("order") else {},
-                    ui_event={"kind": "order_created", "order": res["order"]} if created else None,
+                    ui_event=(
+                        {"kind": "order_created", "order": res["order"], "cart": res.get("cart")}
+                        if created
+                        else None
+                    ),
                 )
         finally:
             conn.close()

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type RefObject } from "react";
 import {
   Baby,
   GitCompareArrows,
@@ -13,12 +13,14 @@ import {
 
 import { compareShopProductsApi } from "../api/client";
 import { ProductCard } from "../components/commerce/ProductCard";
+import { VoiceShowcaseSection } from "../components/commerce/VoiceShowcaseSection";
 import type {
   CommerceProductsResponse,
   ShopCompareResponse,
   ShopProduct,
 } from "../types/commerce";
 import { formatCurrency } from "../utils/format";
+import type { VoiceDisplayState } from "../utils/voiceStateSync";
 
 interface ProductsStorefrontPageProps {
   products: ShopProduct[];
@@ -35,6 +37,9 @@ interface ProductsStorefrontPageProps {
   onBuyNow: (product: ShopProduct, variant?: string, color?: string) => void;
   onRetry: () => void;
   onNotify: (title: string, tone?: "success" | "info" | "error") => void;
+  voiceShowcase?: VoiceDisplayState | null;
+  voiceSectionRef?: RefObject<HTMLElement>;
+  onClearVoiceShowcase?: () => void;
 }
 
 const DEPARTMENT_TABS = [
@@ -58,7 +63,11 @@ export function ProductsStorefrontPage({
   onChangeCategory,
   onOpenProduct,
   onAddToCart,
+  onBuyNow,
   onNotify,
+  voiceShowcase = null,
+  voiceSectionRef,
+  onClearVoiceShowcase,
 }: ProductsStorefrontPageProps) {
   const [priceRange, setPriceRange] = useState<PriceRangeId>("all");
   const [minRating, setMinRating] = useState<number>(0);
@@ -147,6 +156,17 @@ export function ProductsStorefrontPage({
 
   return (
     <div className="page-stack">
+      {voiceShowcase && voiceSectionRef && onClearVoiceShowcase && (
+        <VoiceShowcaseSection
+          showcase={voiceShowcase}
+          sectionRef={voiceSectionRef}
+          onOpenProduct={onOpenProduct}
+          onAddToCart={onAddToCart}
+          onBuyNow={onBuyNow}
+          onClear={onClearVoiceShowcase}
+        />
+      )}
+
       {/* Category Tabs & Filters */}
       <div className="glass-card section-card">
         <div className="storefront-controls-top">
@@ -390,6 +410,7 @@ export function ProductsStorefrontPage({
             <ProductCard
               key={item.id}
               product={item}
+              highlighted={voiceShowcase?.highlightedProductId === item.id}
               onOpenProduct={onOpenProduct}
               onAddToCart={onAddToCart}
               isCompared={compareIds.includes(item.id)}

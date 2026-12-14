@@ -1,3 +1,4 @@
+import type { RefObject } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -8,8 +9,10 @@ import {
 } from "lucide-react";
 
 import { ProductCard } from "../components/commerce/ProductCard";
+import { VoiceShowcaseSection } from "../components/commerce/VoiceShowcaseSection";
 import type { ShopCategorySummary, ShopProduct } from "../types/commerce";
 import type { PageId } from "../types/navigation";
+import type { VoiceDisplayState } from "../utils/voiceStateSync";
 
 interface CustomerHomePageProps {
   products: ShopProduct[];
@@ -22,6 +25,9 @@ interface CustomerHomePageProps {
   onAddToCart: (product: ShopProduct, variant?: string, color?: string) => void;
   onBuyNow: (product: ShopProduct, variant?: string, color?: string) => void;
   onStartVoicePrompt: (prompt: string) => void;
+  voiceShowcase?: VoiceDisplayState | null;
+  voiceSectionRef?: RefObject<HTMLElement>;
+  onClearVoiceShowcase?: () => void;
 }
 
 const VOICE_EXAMPLES = [
@@ -46,7 +52,11 @@ export function CustomerHomePage({
   onBrowseCategory,
   onOpenProduct,
   onAddToCart,
+  onBuyNow,
   onStartVoicePrompt,
+  voiceShowcase = null,
+  voiceSectionRef,
+  onClearVoiceShowcase,
 }: CustomerHomePageProps) {
   const featuredProducts = [
     ...products.filter((p) =>
@@ -117,6 +127,17 @@ export function CustomerHomePage({
           </div>
         </div>
       </section>
+
+      {voiceShowcase && voiceSectionRef && onClearVoiceShowcase && (
+        <VoiceShowcaseSection
+          showcase={voiceShowcase}
+          sectionRef={voiceSectionRef}
+          onOpenProduct={onOpenProduct}
+          onAddToCart={onAddToCart}
+          onBuyNow={onBuyNow}
+          onClear={onClearVoiceShowcase}
+        />
+      )}
 
       {/* Featured Products */}
       <section className="aishop-shelf">

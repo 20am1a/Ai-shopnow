@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic } from "lucide-react";
 
 import {
@@ -91,6 +91,13 @@ import type {
   OverviewAnalyticsResponse,
 } from "./types/operations";
 import type { VoiceUiEvent } from "./types/voice";
+import {
+  deriveVoiceDisplayAction,
+  isCheckoutValidForCart,
+  reconcileCartState,
+  shouldTriggerProductScroll,
+  type VoiceDisplayState,
+} from "./utils/voiceStateSync";
 
 const THEME_STORAGE_KEY = "aishopnow_theme_v1";
 const VOICE_STORAGE_KEY = "aishopnow_voice";
@@ -204,6 +211,10 @@ export function App() {
   const [voiceDockOpen, setVoiceDockOpen] = useState(false);
   const [voiceDockMinimized, setVoiceDockMinimized] = useState(false);
   const [voiceAutoStartNonce, setVoiceAutoStartNonce] = useState(0);
+  const [voiceShowcase, setVoiceShowcase] = useState<VoiceDisplayState | null>(null);
+  const voiceShowcaseRef = useRef<HTMLElement>(null);
+  const voiceShowcaseSeqRef = useRef<number>(0);
+  const lastScrolledShowcaseSeqRef = useRef<number>(0);
   const [voiceMiniState, setVoiceMiniState] = useState<{
     active: boolean;
     speaking: boolean;
@@ -295,6 +306,13 @@ export function App() {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
+  const setCartSynced = useCallback((nextCart: ShopCartSummary | null) => {
+    setShopCart((prev) => reconcileCartState(prev, nextCart));
+    if (nextCart && (!nextCart.pending_checkout || nextCart.confirmation_valid === false)) {
+      setPendingCheckout(null);
+    }
+  }, []);
+
   const refreshShoppingState = useCallback(async () => {
     try {
       const [productsRes, catsRes, cartRes, ordersRes, profileRes, adminRes] =
@@ -308,14 +326,14 @@ export function App() {
         ]);
       setShopProducts(productsRes.items);
       setShopCategories(catsRes);
-      setShopCart(cartRes);
+      setCartSynced(cartRes);
       setShopOrders(ordersRes.orders);
       setShopProfile(profileRes);
       setAdminDashboard(adminRes);
     } catch {
       // Soft fail cleanly during offline periods.
     }
-  }, []);
+  }, [setCartSynced]);
 
   const loadCommerceDateFilter = useCallback(
     async (startDate?: string, endDate?: string) => {
@@ -502,7 +520,7 @@ export function App() {
           selected_variant: variant || product.sizes[0] || "Standard",
           selected_color: color || product.colors?.[0],
         });
-        setShopCart(res.cart);
+        setCartSynced(res.cart);
         setPendingCheckout(null);
         notify(res.message, "success");
         return true;
@@ -514,7 +532,7 @@ export function App() {
         return false;
       }
     },
-    [notify],
+    [notify, setCartSynced],
   );
 
   const handleBuyNow = useCallback(
@@ -547,7 +565,7 @@ export function App() {
           selected_variant: variant,
           selected_color: color,
         });
-        setShopCart(res.cart);
+        setCartSynced(res.cart);
         setPendingCheckout(null);
       } catch (err) {
         notify(
@@ -556,7 +574,7 @@ export function App() {
         );
       }
     },
-    [notify],
+    [notify, setCartSynced],
   );
 
   const handleUpdateShopCartVariant = useCallback(
@@ -576,7 +594,7 @@ export function App() {
           current_variant: currentVariant,
           current_color: currentColor,
         });
-        setShopCart(res.cart);
+        setCartSynced(res.cart);
         setPendingCheckout(null);
         notify(res.message, "success");
       } catch (err) {
@@ -586,14 +604,14 @@ export function App() {
         );
       }
     },
-    [notify],
+    [notify, setCartSynced],
   );
 
   const handleRemoveShopCartItem = useCallback(
     async (productId: string, variant: string, color?: string) => {
       try {
         const res = await removeShopCartItem(productId, variant, color, "default");
-        setShopCart(res.cart);
+        setCartSynced(res.cart);
         setPendingCheckout(null);
         notify(res.message, "info");
       } catch (err) {
@@ -603,19 +621,19 @@ export function App() {
         );
       }
     },
-    [notify],
+    [notify, setCartSynced],
   );
 
   const handleClearShopCart = useCallback(async () => {
     try {
       const next = await clearShopCartApi("default");
-      setShopCart(next);
+      setCartSynced(next);
       setPendingCheckout(null);
       notify("Shopping cart cleared", "info");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to clear cart", "error");
     }
-  }, [notify]);
+  }, [notify, setCartSynced]);
 
   const handleValidateCheckout = useCallback(
     async (customerName: string, customerPhone: string, deliveryAddress: string) => {
@@ -644,15 +662,27 @@ export function App() {
 
   const handleConfirmDemoOrder = useCallback(
     async (checkoutId: string) => {
+      if (pendingCheckout && !isCheckoutValidForCart(pendingCheckout, shopCart)) {
+        setPendingCheckout(null);
+        notify(
+          "Your cart changed after validation. Please review the updated summary and confirm again.",
+          "error",
+        );
+        return;
+      }
       setCheckoutBusy(true);
       try {
         const res = await placeShopDemoOrderApi({
           session_id: "default",
           checkout_id: checkoutId,
           confirmed: true,
+          expected_cart_version: pendingCheckout?.cart_version ?? shopCart?.cart_version,
           language_used: selectedLanguage,
         });
         setPendingCheckout(null);
+        if (res.cart) {
+          setCartSynced(res.cart);
+        }
         setLastPlacedOrder(res.order);
         await refreshShoppingState();
         notify(res.message, "success");
@@ -665,7 +695,7 @@ export function App() {
         setCheckoutBusy(false);
       }
     },
-    [notify, refreshShoppingState, selectedLanguage],
+    [notify, pendingCheckout, refreshShoppingState, selectedLanguage, setCartSynced, shopCart],
   );
 
   const handleCancelCheckout = useCallback(
@@ -677,7 +707,7 @@ export function App() {
           checkout_id: checkoutId,
         });
         setPendingCheckout(null);
-        setShopCart(res.cart);
+        setCartSynced(res.cart);
         notify(res.message, "info");
       } catch (err) {
         notify(
@@ -688,18 +718,79 @@ export function App() {
         setCheckoutBusy(false);
       }
     },
-    [notify],
+    [notify, setCartSynced],
   );
+
+  useEffect(() => {
+    const seq = voiceShowcase?.seq ?? 0;
+    if (!shouldTriggerProductScroll(seq, lastScrolledShowcaseSeqRef.current)) {
+      return;
+    }
+    if (!voiceShowcaseRef.current) {
+      return;
+    }
+    lastScrolledShowcaseSeqRef.current = seq;
+    const raf = window.requestAnimationFrame(() => {
+      voiceShowcaseRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [voiceShowcase?.seq, activePage]);
 
   const handleUiControlEvent = useCallback(
     (evt: VoiceUiEvent) => {
-      if (evt.kind !== "viewer_control") return;
-      if (evt.action === "open_cart") {
-        if (evt.cart) setShopCart(evt.cart);
+      if (evt.kind === "language_changed") {
+        handleChangeLanguage(evt.language);
+        return;
+      }
+      if (evt.kind === "cart_updated") {
+        setCartSynced(evt.cart);
+        setPendingCheckout(null);
+        return;
+      }
+      if (evt.kind === "checkout_pending") {
+        if (evt.checkout.cart) {
+          setCartSynced(evt.checkout.cart);
+        }
+        setPendingCheckout(evt.checkout);
+        return;
+      }
+      if (evt.kind === "checkout_cancelled") {
+        setPendingCheckout(null);
+        setCartSynced(evt.cart);
+        return;
+      }
+      if (evt.kind === "order_created") {
+        setPendingCheckout(null);
+        setLastPlacedOrder(evt.order);
+        if (evt.cart) {
+          setCartSynced(evt.cart);
+        }
+        return;
+      }
+      if (evt.kind === "viewer_control" && evt.action === "open_cart") {
+        if (evt.cart) setCartSynced(evt.cart);
         setCartOpen(true);
         return;
       }
-      if (!evt.product) return;
+
+      const nextShowcase = deriveVoiceDisplayAction(evt, voiceShowcaseSeqRef.current);
+      if (nextShowcase) {
+        voiceShowcaseSeqRef.current = nextShowcase.seq;
+        setVoiceShowcase(nextShowcase);
+        if (nextShowcase.focusProduct) {
+          setSelectedProductId(nextShowcase.focusProduct.id);
+        }
+        if (
+          activePage !== "home" &&
+          activePage !== "products" &&
+          activePage !== "product_detail" &&
+          activePage !== "voice"
+        ) {
+          setActivePage("products");
+        }
+      }
+
+      if (evt.kind !== "viewer_control" || !evt.product) return;
       setSelectedProductId(evt.product.id);
       if (evt.action === "photos") {
         setPreferredViewMode("photos");
@@ -731,7 +822,7 @@ export function App() {
         });
       }
     },
-    [],
+    [activePage, handleChangeLanguage, setCartSynced],
   );
 
   const cartCount = shopCart?.item_count ?? 0;
@@ -810,6 +901,9 @@ export function App() {
                 void handleBuyNow(product, variant, 1, color)
               }
               onStartVoicePrompt={handleStartVoicePrompt}
+              voiceShowcase={voiceShowcase}
+              voiceSectionRef={voiceShowcaseRef}
+              onClearVoiceShowcase={() => setVoiceShowcase(null)}
             />
           )}
 
@@ -833,6 +927,9 @@ export function App() {
               }
               onRetry={() => void loadWorkspaceData()}
               onNotify={notify}
+              voiceShowcase={voiceShowcase}
+              voiceSectionRef={voiceShowcaseRef}
+              onClearVoiceShowcase={() => setVoiceShowcase(null)}
             />
           )}
 
