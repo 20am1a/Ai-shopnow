@@ -869,3 +869,59 @@ def test_live_voice_tool_call_routes_to_postgres_when_database_url_set(
         ("shopping", "search_products", None),
         ("legacy", "get_district_performance", None),
     ]
+
+
+def test_default_customer_profile_is_vijay_and_upgrades_legacy_default(tmp_path: Path) -> None:
+    """Verify default customer account uses Vijay and upgrades legacy default safely."""
+    from app.catalog_seed import seed_catalog_data
+    from app.commerce_database import get_commerce_db
+
+    settings = _init_isolated_dbs(tmp_path)
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    def _override_db():
+        conn = get_commerce_connection(settings.commerce_database_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    app.dependency_overrides[get_commerce_db] = _override_db
+    try:
+        with TestClient(app) as client:
+            profile_resp = client.get("/shop/profile")
+            assert profile_resp.status_code == 200
+            assert profile_resp.json()["full_name"] == "Vijay"
+
+            new_session_resp = client.get("/shop/profile", params={"session_id": "fresh-user-99"})
+            assert new_session_resp.status_code == 200
+            assert new_session_resp.json()["full_name"] == "Vijay"
+
+        conn = get_commerce_connection(settings.commerce_database_path)
+        try:
+            conn.execute(
+                "UPDATE customer_profiles SET full_name = ?, email = ? WHERE session_id = 'default'",
+                ("Aarav Sharma", "aarav.sharma@voiceops-demo.in"),
+            )
+            conn.commit()
+            seed_catalog_data(conn)
+            upgraded = conn.execute(
+                "SELECT full_name, email FROM customer_profiles WHERE session_id = 'default'"
+            ).fetchone()
+            assert upgraded["full_name"] == "Vijay"
+            assert upgraded["email"] == "vijay@aishopnow-demo.in"
+
+            conn.execute(
+                "UPDATE customer_profiles SET full_name = ? WHERE session_id = 'default'",
+                ("Custom Shopper",),
+            )
+            conn.commit()
+            seed_catalog_data(conn)
+            preserved = conn.execute(
+                "SELECT full_name FROM customer_profiles WHERE session_id = 'default'"
+            ).fetchone()
+            assert preserved["full_name"] == "Custom Shopper"
+        finally:
+            conn.close()
+    finally:
+        app.dependency_overrides.clear()

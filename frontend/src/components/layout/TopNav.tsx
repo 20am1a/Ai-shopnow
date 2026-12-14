@@ -72,7 +72,7 @@ export function TopNav({
   cartCount,
   onOpenCart,
   onOpenMobileMenu,
-  customerName = "Aarav Sharma",
+  customerName = "Vijay",
 }: TopNavProps) {
   const [categoriesOpen, setCategoriesOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);

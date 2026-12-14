@@ -2415,8 +2415,8 @@ def _ensure_default_profiles(conn: Any) -> None:
         """,
         (
             "default",
-            "Aarav Sharma",
-            "aarav.sharma@voiceops-demo.in",
+            "Vijay",
+            "vijay@aishopnow-demo.in",
             "+91 98450 12345",
             "42, 12th Main Road, Indiranagar",
             "Bengaluru",
@@ -2424,5 +2424,24 @@ def _ensure_default_profiles(conn: Any) -> None:
             "560038",
             "English",
             now,
+        ),
+    )
+    conn.execute(
+        """
+        UPDATE customer_profiles
+        SET full_name = ?,
+            email = CASE
+                WHEN email IN ('aarav.sharma@voiceops-demo.in', 'aarav.sharma@aishopnow-demo.in') THEN ?
+                ELSE email
+            END,
+            updated_at = ?
+        WHERE session_id = ? AND full_name = ?
+        """,
+        (
+            "Vijay",
+            "vijay@aishopnow-demo.in",
+            now,
+            "default",
+            "Aarav Sharma",
         ),
     )

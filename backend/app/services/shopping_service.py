@@ -1134,8 +1134,8 @@ def get_customer_profile(conn: sqlite3.Connection, session_id: str = "default") 
     if row is None:
         return {
             "session_id": session_id,
-            "full_name": "Aarav Sharma",
-            "email": "aarav.sharma@voiceops-demo.in",
+            "full_name": "Vijay",
+            "email": "vijay@aishopnow-demo.in",
             "phone": "+91 98450 12345",
             "address_line": "42, 12th Main Road, Indiranagar",
             "city": "Bengaluru",

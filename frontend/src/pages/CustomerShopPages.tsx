@@ -795,7 +795,7 @@ export function CheckoutPage({
   onNavigate: (page: PageId) => void;
   onTrackOrder: (orderCode: string) => void;
 }) {
-  const [recipientName, setRecipientName] = useState(profile?.full_name ?? "Aarav Sharma");
+  const [recipientName, setRecipientName] = useState(profile?.full_name ?? "Vijay");
   const [recipientPhone, setRecipientPhone] = useState(profile?.phone ?? "+91 98450 12345");
   const [addressText, setAddressText] = useState(
     profile?.formatted_address ?? "42, 12th Main Road, Indiranagar, Bengaluru, Karnataka - 560038",
@@ -1251,8 +1251,8 @@ export function CustomerProfilePage({
   onNotify: (title: string, tone?: "success" | "info" | "error") => void;
 }) {
   const [form, setForm] = useState({
-    full_name: profile?.full_name ?? "Aarav Sharma",
-    email: profile?.email ?? "aarav.sharma@aishopnow-demo.in",
+    full_name: profile?.full_name ?? "Vijay",
+    email: profile?.email ?? "vijay@aishopnow-demo.in",
     phone: profile?.phone ?? "+91 98450 12345",
     address_line: profile?.address_line ?? "42, 12th Main Road, Indiranagar",
     city: profile?.city ?? "Bengaluru",

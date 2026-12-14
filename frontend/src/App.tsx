@@ -773,7 +773,7 @@ export function App() {
           cartCount={cartCount}
           onOpenCart={() => setCartOpen(true)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          customerName={shopProfile?.full_name ?? "Aarav Sharma"}
+          customerName={shopProfile?.full_name ?? "Vijay"}
         />
 
         <main className={isAdminView ? "saas-content" : "shop-content"} key={activePage}>
